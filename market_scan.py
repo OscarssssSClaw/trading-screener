@@ -7,8 +7,11 @@ sort by a field, not by an expression.
 
 from __future__ import annotations
 
+import json
+import urllib.error
+import urllib.request
+
 import pandas as pd
-from tradingview_screener import Column, Query
 
 from screen_rules import (
     ADR_MIN_PCT,
@@ -66,35 +69,142 @@ NUMERIC_COLUMNS = (
 )
 
 
+# Direct POST to the public America scanner. The previous client started from the stock
+# screener preset, and where() replaced `filter` without clearing this `filter2`.
+SCANNER_URL = 'https://scanner.tradingview.com/america/scan'
+SCANNER_HEADERS = {
+    'authority': 'scanner.tradingview.com',
+    'sec-ch-ua': '" Not A;Brand";v="99", "Chromium";v="98", "Google Chrome";v="98"',
+    'accept': 'text/plain, */*; q=0.01',
+    'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'sec-ch-ua-mobile': '?0',
+    'user-agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)'
+        'Chrome/98.0.4758.102 Safari/537.36'
+    ),
+    'sec-ch-ua-platform': '"Windows"',
+    'origin': 'https://www.tradingview.com',
+    'sec-fetch-site': 'same-site',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-dest': 'empty',
+    'referer': 'https://www.tradingview.com/',
+    'accept-language': 'en-US,en;q=0.9,it;q=0.8',
+}
+STOCK_FILTER2 = {
+    'operator': 'and',
+    'operands': [
+        {
+            'operation': {
+                'operator': 'or',
+                'operands': [
+                    {
+                        'operation': {
+                            'operator': 'and',
+                            'operands': [
+                                {'expression': {'left': 'type', 'operation': 'equal', 'right': 'stock'}},
+                                {'expression': {'left': 'typespecs', 'operation': 'has', 'right': ['common']}},
+                            ],
+                        }
+                    },
+                    {
+                        'operation': {
+                            'operator': 'and',
+                            'operands': [
+                                {'expression': {'left': 'type', 'operation': 'equal', 'right': 'stock'}},
+                                {'expression': {'left': 'typespecs', 'operation': 'has', 'right': ['preferred']}},
+                            ],
+                        }
+                    },
+                    {
+                        'operation': {
+                            'operator': 'and',
+                            'operands': [
+                                {'expression': {'left': 'type', 'operation': 'equal', 'right': 'dr'}},
+                            ],
+                        }
+                    },
+                    {
+                        'operation': {
+                            'operator': 'and',
+                            'operands': [
+                                {'expression': {'left': 'type', 'operation': 'equal', 'right': 'fund'}},
+                                {
+                                    'expression': {
+                                        'left': 'typespecs',
+                                        'operation': 'has_none_of',
+                                        'right': ['etf', 'mutual', 'closedend'],
+                                    }
+                                },
+                            ],
+                        }
+                    },
+                ],
+            }
+        },
+        {'expression': {'left': 'typespecs', 'operation': 'has_none_of', 'right': ['pre-ipo']}},
+    ],
+}
+
+
 def base_filters(near_52w=False):
     filters = [
-        Column('is_primary') == True,
-        Column('close') >= MIN_PRICE,
-        Column('exchange').isin(['NASDAQ', 'NYSE', 'AMEX']),
-        Column('type') == 'stock',
-        Column('typespecs').has(['common']),
-        Column('typespecs').has_none_of(['etf', 'etn']),
-        Column('average_volume_30d_calc') >= 100,
-        Column('market_cap_basic') >= MIN_MARKET_CAP,
+        {'left': 'is_primary', 'operation': 'equal', 'right': True},
+        {'left': 'close', 'operation': 'egreater', 'right': MIN_PRICE},
+        {'left': 'exchange', 'operation': 'in_range', 'right': ['NASDAQ', 'NYSE', 'AMEX']},
+        {'left': 'type', 'operation': 'equal', 'right': 'stock'},
+        {'left': 'typespecs', 'operation': 'has', 'right': ['common']},
+        {'left': 'typespecs', 'operation': 'has_none_of', 'right': ['etf', 'etn']},
+        {'left': 'average_volume_30d_calc', 'operation': 'egreater', 'right': 100},
+        {'left': 'market_cap_basic', 'operation': 'egreater', 'right': MIN_MARKET_CAP},
     ]
     if near_52w:
         # 0.999 means the close is at least 99.9% of the 52-week high (within 0.1%).
-        filters.append(Column('close').above_pct('price_52_week_high', 0.999))
+        filters.append({'left': 'close', 'operation': 'above%', 'right': ['price_52_week_high', 0.999]})
     return filters
 
 
-def fetch_scanner_page(offset, limit, near_52w=False):
-    # TradingView range is [start, end), and Query.limit() writes the end index, not a page length.
-    query = (
-        Query()
-        .set_markets('america')
-        .select(*SCAN_COLUMNS)
-        .where(*base_filters(near_52w=near_52w))
-        .order_by('market_cap_basic', ascending=False)
-        .offset(offset)
-        .limit(offset + limit)
+def scanner_payload(offset, limit, near_52w=False):
+    # TradingView range is [start, end). limit() wrote the end index, not a page length.
+    return {
+        'markets': ['america'],
+        'symbols': {},
+        'options': {'lang': 'en'},
+        'columns': list(SCAN_COLUMNS),
+        'filter': base_filters(near_52w=near_52w),
+        'filter2': json.loads(json.dumps(STOCK_FILTER2)),
+        'sort': {'sortBy': 'market_cap_basic', 'sortOrder': 'desc', 'nullsFirst': False},
+        'range': [offset, offset + limit],
+        'ignore_unknown_fields': False,
+    }
+
+
+def frame_from_scanner(payload, body):
+    rows = body.get('data') or []
+    columns = ['ticker', *payload.get('columns', ())]
+    frame = pd.DataFrame(([row['s'], *row['d']] for row in rows), columns=columns)
+    return body.get('totalCount'), frame
+
+
+def post_scanner(payload, timeout=60, opener=None):
+    request = urllib.request.Request(
+        SCANNER_URL,
+        data=json.dumps(payload).encode('utf-8'),
+        headers=dict(SCANNER_HEADERS),
+        method='POST',
     )
-    return query.get_scanner_data(timeout=60)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=timeout) as response:
+            return json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode('utf-8', errors='replace')
+        raise RuntimeError(f'scanner HTTP {exc.code}: {detail}') from exc
+
+
+def fetch_scanner_page(offset, limit, near_52w=False, *, post=None):
+    payload = scanner_payload(offset, limit, near_52w=near_52w)
+    body = (post or post_scanner)(payload, timeout=60)
+    return frame_from_scanner(payload, body)
 
 
 def paginate_scan(fetch_page, *, page_size=1000, max_rows=20000, label='scan'):
