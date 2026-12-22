@@ -1326,8 +1326,7 @@ def make_row(row, price_data, anim_delay=0):
         iv_display = EM_DASH
     closes_for_hv = [bar.get('close') for bar in (full_bars.get(ticker) or price_data.get(ticker) or [])]
     hv_pct = realized_vol_pct(closes_for_hv)
-    if hv_pct is not None and hv_pct > 0:
-        iv_display = f"{iv_display} · HV {hv_pct:.0f}%"
+    hv_display = f"HV {hv_pct:.0f}%" if hv_pct is not None and hv_pct > 0 else ''
     if iv_val is not None and hv_pct is not None and hv_pct > 0:
         iv_hv_title = html.escape(
             f"ATM implied volatility {iv_val:.1f}% versus {hv_pct:.1f}% realised volatility from the last 20 daily closes.",
@@ -1401,7 +1400,7 @@ def make_row(row, price_data, anim_delay=0):
     if float_shares:
         call_float_title = html.escape(f"Displayed contract volume share-equivalent: {call_share_equiv:,} shares ({contract_call_volume:,} contracts) / float {float_shares:,}. Not delta-adjusted.", quote=True)
     else:
-        call_float_title = "Call/Float unavailable: missing float shares or no displayed gamma contract. Not delta-adjusted."
+        call_float_title = html.escape("Call/Float unavailable: missing float shares or no displayed gamma contract. Not delta-adjusted.", quote=True)
     sector_raw = clean_industry_label(row.get('sector', '-'))
     industry_raw = clean_industry_label(row.get('industry', '-'))
     sector = html.escape(sector_raw)
@@ -1498,14 +1497,25 @@ def make_row(row, price_data, anim_delay=0):
         'unknown': 'strategy-opt-unknown',
     }.get(trade.get('status'), 'strategy-opt-unknown')
     badges.append(f'<span class="strategy-badge {trade_class}" title="{trade_title}">{html.escape(trade.get("label") or "options unknown")}</span>')
-    # Squeeze badges stay in the data attributes for the Squeeze list. They are not drawn on the card.
     if gamma_score_val >= 60:
+        badges.append(
+            f'<span class="strategy-badge strategy-gamma squeeze-reason" title="{gamma_title}">Gamma Squeeze</span>'
+        )
         strat_list.append('Gamma')
     if short_fuel in ('High', 'Very High'):
+        badges.append(
+            f'<span class="strategy-badge strategy-short squeeze-reason" title="{short_title}">Short Fuel</span>'
+        )
         strat_list.append('ShortFuel')
     if call_float_pct is not None and call_float_pct >= 5:
+        badges.append(
+            f'<span class="strategy-badge strategy-callfloat squeeze-reason" title="{call_float_title}">Call/Float</span>'
+        )
         strat_list.append('CallFloat')
     if gamma_wall_score_val >= 60:
+        badges.append(
+            f'<span class="strategy-badge strategy-gammawall squeeze-reason" title="{gamma_wall_title}">Gamma Wall</span>'
+        )
         strat_list.append('GammaWall')
     
     badges_str = ''.join(badges)
@@ -1532,7 +1542,7 @@ def make_row(row, price_data, anim_delay=0):
             </div>
             <div class="mobile-primary-metrics">
                 <div class="stock-price">{'$' + close_display if close is not None else EM_DASH}</div>
-                <div class="metric iv-metric" title="{iv_hv_title}">IV<br><span class="iv-value iv-{iv_class}">{iv_display}</span></div>
+                <div class="metric iv-metric" title="{iv_hv_title}">IV<br><span class="iv-value iv-{iv_class}">{iv_display}</span>{f'<span class="hv-value">{hv_display}</span>' if hv_display else ''}</div>
                 <div class="metric" title="{rs_title}">RS<br><span class="{rs_color}">{rs_display}</span></div>
             </div>
         </div>
@@ -2115,6 +2125,22 @@ body::before{{
     padding:4px 10px;
     border-radius:4px;
     display:inline-block;
+    white-space:nowrap;
+}}
+
+.iv-metric{{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:2px;
+}}
+
+.hv-value{{
+    font-size:11px;
+    font-weight:700;
+    color:var(--text-secondary);
+    white-space:nowrap;
+    line-height:1.2;
 }}
 
 .iv-high{{background:var(--red);color:#fff}}
@@ -2128,11 +2154,14 @@ body::before{{
 .strategy-badge{{
     padding:3px 8px;
     border-radius:4px;
-    font-size:9px;
+    font-size:11px;
     font-weight:700;
     text-transform:uppercase;
     letter-spacing:0.5px;
 }}
+
+.squeeze-reason{{display:none}}
+body.mode-squeeze .squeeze-reason{{display:inline-block}}
 
 .strategy-badge.strategy-vcp{{background:var(--blue)}}
 .strategy-badge.strategy-qullamaggie{{background:var(--red)}}
@@ -2411,7 +2440,7 @@ body::before{{
     z-index:5;
     display:flex;
     gap:8px;
-    font-size:9px;
+    font-size:11px;
     font-weight:700;
     letter-spacing:0.2px;
     pointer-events:none;
@@ -2446,14 +2475,42 @@ body::before{{
     box-shadow:0 24px 64px rgba(0,0,0,0.5);
 }}
 
+.modal-head{{
+    position:sticky;
+    top:0;
+    z-index:3;
+    display:flex;
+    align-items:flex-start;
+    justify-content:space-between;
+    gap:12px;
+    margin:-8px -8px 16px;
+    padding:8px;
+    background:linear-gradient(145deg, var(--bg-secondary), var(--bg-card));
+}}
+
 .modal-title{{
     font-size:22px;
     font-weight:700;
     color:var(--text-primary);
-    margin-bottom:24px;
+    margin-bottom:0;
     display:flex;
     align-items:center;
     gap:10px;
+}}
+
+.modal-close-x{{
+    flex:none;
+    min-width:44px;
+    min-height:44px;
+    padding:8px 12px;
+    border-radius:8px;
+    border:1px solid var(--border);
+    background:var(--bg-card);
+    color:var(--text-primary);
+    font-family:inherit;
+    font-size:14px;
+    font-weight:700;
+    cursor:pointer;
 }}
 
 .modal-title::before{{
@@ -2507,31 +2564,38 @@ body::before{{
 
     .header{{
         position:relative;
-        flex-direction:row;
-        flex-wrap:wrap;
-        gap:10px;
+        display:grid;
+        grid-template-columns:minmax(0, 1fr) auto;
+        grid-template-areas:
+            "title info"
+            "meta meta";
+        gap:8px 10px;
         text-align:left;
         padding:10px 14px;
         align-items:center;
     }}
     .header::before{{width:100%;height:2px;top:0}}
-    .header h1{{font-size:15px;white-space:nowrap}}
+    .header h1{{font-size:16px;white-space:nowrap;grid-area:title}}
     .header-meta{{
-        margin-left:auto;
+        grid-area:meta;
+        margin-left:0;
         gap:4px;
-        align-items:flex-end;
+        align-items:flex-start;
         flex-direction:column;
         max-width:100%;
     }}
-    .header-meta p{{font-size:9px;line-height:1.1}}
+    .header-meta p{{font-size:12px;line-height:1.3}}
     .info-btn{{
-        padding:6px 8px;
+        grid-area:info;
+        justify-self:end;
+        padding:8px 10px;
         font-size:0;
-        min-width:34px;
+        min-width:44px;
+        min-height:44px;
     }}
     .info-btn::before{{
         content:'ℹ️';
-        font-size:14px;
+        font-size:16px;
     }}
 
     .filter-section{{
@@ -2547,22 +2611,24 @@ body::before{{
     }}
     .filter-label{{
         grid-column:1 / -1;
-        font-size:9px;
-        letter-spacing:1.6px;
+        font-size:12px;
+        letter-spacing:1.2px;
         color:var(--accent);
     }}
     .filter-select{{
         width:100%;
         min-width:0;
+        min-height:44px;
         padding:10px 28px 10px 10px;
-        font-size:12px;
+        font-size:13px;
         border-radius:10px;
     }}
     .filter-input{{
         width:100%;
         min-width:0;
+        min-height:44px;
         padding:10px;
-        font-size:12px;
+        font-size:13px;
         border-radius:10px;
     }}
     .result-count{{
@@ -2576,12 +2642,19 @@ body::before{{
     }}
     .mode-btn{{
         flex:1;
+        min-height:44px;
         padding:10px 8px;
+        font-size:14px;
     }}
 
     .content{{padding:12px}}
     .sector-summary{{padding:8px 12px 10px}}
-    .sector-note{{font-size:10px}}
+    .sector-note{{font-size:12px}}
+    .sector-pill,.sector-clear{{
+        min-height:44px;
+        padding:10px 12px;
+        font-size:12px;
+    }}
 
     .stock-row{{
         flex-wrap:wrap;
@@ -2613,27 +2686,32 @@ body::before{{
     }}
     .stock-name{{
         font-size:16px;
-        line-height:1.15;
+        line-height:1.25;
         margin-bottom:6px;
-        white-space:nowrap;
-        overflow:hidden;
-        text-overflow:ellipsis;
+        white-space:normal;
+        overflow:visible;
+        text-overflow:unset;
     }}
     .stock-ticker{{
-        font-size:12px;
-        gap:5px;
+        font-size:13px;
+        gap:6px;
+    }}
+    .ticker-link{{
+        display:inline-flex;
+        align-items:center;
+        min-height:44px;
     }}
     .stock-sector{{
-        font-size:10px;
-        white-space:nowrap;
-        overflow:hidden;
-        text-overflow:ellipsis;
+        font-size:12px;
+        white-space:normal;
+        overflow:visible;
+        text-overflow:unset;
     }}
 
     .mobile-primary-metrics{{
         width:100%;
         display:grid;
-        grid-template-columns:1fr 72px 72px;
+        grid-template-columns:minmax(0, 1fr) minmax(96px, 1.15fr) 68px;
         gap:8px;
         align-items:stretch;
         order:2;
@@ -2661,6 +2739,8 @@ body::before{{
         padding:3px 6px;
         margin-top:2px;
     }}
+    .hv-value{{font-size:12px}}
+    .chart-legend{{font-size:11px}}
 
     .secondary-metrics{{
         width:100%;
@@ -2685,9 +2765,10 @@ body::before{{
     }}
 
     .strategy-badge{{
-        padding:3px 6px;
-        font-size:8px;
+        padding:4px 8px;
+        font-size:11px;
         border-radius:999px;
+        line-height:1.3;
     }}
 
     .gamma-contract-card{{
@@ -2737,7 +2818,7 @@ body::before{{
 
 @media (max-width:380px){{
     .mobile-primary-metrics{{
-        grid-template-columns:1fr 64px 64px;
+        grid-template-columns:minmax(0, 1fr) minmax(92px, 1.2fr) 60px;
     }}
     .stock-price{{font-size:19px}}
     .filter-section{{grid-template-columns:1fr}}
@@ -2745,7 +2826,7 @@ body::before{{
 }}
 </style>
 </head>
-<body>
+<body class="mode-setups">
 <div class="header">
     <h1>Trading <span>Screener</span></h1>
     <div class="header-meta">
@@ -2802,7 +2883,10 @@ body::before{{
 </div>
 <div class="modal" id="infoModal">
     <div class="modal-content">
-        <div class="modal-title">📊 Strategy Criteria</div>
+        <div class="modal-head">
+            <div class="modal-title">Strategy Criteria</div>
+            <button type="button" class="modal-close-x" onclick="closeInfo()" aria-label="Close strategy criteria">Close</button>
+        </div>
         <div class="modal-section">
             <h3>VCP (Volatility Contraction Pattern)</h3>
             <p>Price-only Minervini trend template plus contraction. Not a SEPA earnings screen.<br>
@@ -3098,6 +3182,8 @@ function rowInMode(row, mode) {{
 
 function setMode(mode) {{
     currentMode = mode === 'squeeze' ? 'squeeze' : 'setups';
+    document.body.classList.toggle('mode-squeeze', currentMode === 'squeeze');
+    document.body.classList.toggle('mode-setups', currentMode !== 'squeeze');
     document.querySelectorAll('.mode-btn').forEach(function(btn) {{
         var on = btn.getAttribute('data-mode') === currentMode;
         btn.classList.toggle('active', on);
@@ -3240,37 +3326,47 @@ function showAllRows() {{
         }}
     }});
     
+    function symbolTie(a, b) {{
+        return (a.getAttribute('data-symbol') || '').localeCompare(b.getAttribute('data-symbol') || '');
+    }}
+    function cmpAttr(a, b, attr, desc) {{
+        var av = parseFloat(a.getAttribute(attr) || 0);
+        var bv = parseFloat(b.getAttribute(attr) || 0);
+        if (av !== bv) return desc ? bv - av : av - bv;
+        return symbolTie(a, b);
+    }}
     rows.sort(function(a, b) {{
         if (currentSort === 'rs-desc') {{
-            return parseFloat(b.getAttribute('data-rs') || 0) - parseFloat(a.getAttribute('data-rs') || 0);
+            return cmpAttr(a, b, 'data-rs', true);
         }} else if (currentSort === 'rs-asc') {{
-            return parseFloat(a.getAttribute('data-rs') || 0) - parseFloat(b.getAttribute('data-rs') || 0);
+            return cmpAttr(a, b, 'data-rs', false);
         }} else if (currentSort === 'iv-desc') {{
-            return parseFloat(b.getAttribute('data-iv') || 0) - parseFloat(a.getAttribute('data-iv') || 0);
+            return cmpAttr(a, b, 'data-iv', true);
         }} else if (currentSort === 'iv-asc') {{
-            return parseFloat(a.getAttribute('data-iv') || 0) - parseFloat(b.getAttribute('data-iv') || 0);
+            return cmpAttr(a, b, 'data-iv', false);
         }} else if (currentSort === 'gamma-desc') {{
-            return parseFloat(b.getAttribute('data-gamma') || 0) - parseFloat(a.getAttribute('data-gamma') || 0);
+            return cmpAttr(a, b, 'data-gamma', true);
         }} else if (currentSort === 'wall-desc') {{
-            return parseFloat(b.getAttribute('data-wall') || 0) - parseFloat(a.getAttribute('data-wall') || 0);
+            return cmpAttr(a, b, 'data-wall', true);
         }} else if (currentSort === 'gex-abs-desc') {{
-            return Math.abs(parseFloat(b.getAttribute('data-gexnet') || 0)) - Math.abs(parseFloat(a.getAttribute('data-gexnet') || 0));
+            var gex = Math.abs(parseFloat(b.getAttribute('data-gexnet') || 0)) - Math.abs(parseFloat(a.getAttribute('data-gexnet') || 0));
+            return gex !== 0 ? gex : symbolTie(a, b);
         }} else if (currentSort === 'short-desc') {{
-            return parseFloat(b.getAttribute('data-short') || 0) - parseFloat(a.getAttribute('data-short') || 0);
+            return cmpAttr(a, b, 'data-short', true);
         }} else if (currentSort === 'callfloat-desc') {{
-            return parseFloat(b.getAttribute('data-callfloat') || 0) - parseFloat(a.getAttribute('data-callfloat') || 0);
+            return cmpAttr(a, b, 'data-callfloat', true);
         }} else if (currentSort === 'price-desc') {{
-            return parseFloat(b.getAttribute('data-price') || 0) - parseFloat(a.getAttribute('data-price') || 0);
+            return cmpAttr(a, b, 'data-price', true);
         }} else if (currentSort === 'price-asc') {{
-            return parseFloat(a.getAttribute('data-price') || 0) - parseFloat(b.getAttribute('data-price') || 0);
+            return cmpAttr(a, b, 'data-price', false);
         }} else if (currentSort === 'dist-asc') {{
             var distA = a.getAttribute('data-dist');
             var distB = b.getAttribute('data-dist');
             var numA = distA === null || distA === '' ? Number.POSITIVE_INFINITY : parseFloat(distA);
             var numB = distB === null || distB === '' ? Number.POSITIVE_INFINITY : parseFloat(distB);
-            return numA - numB;
+            return numA !== numB ? numA - numB : symbolTie(a, b);
         }}
-        return 0;
+        return symbolTie(a, b);
     }});
     
     var parent = document.querySelector('.content');
