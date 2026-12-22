@@ -11,10 +11,12 @@ import json
 import html
 from pathlib import Path
 
-from market_scan import scan_liquid_universe, scan_near_52w
+from market_scan import scan_benchmarks, scan_liquid_universe, scan_near_52w
 from screen_rules import (
     ADR_MIN_PCT,
     ADV_MIN_DOLLARS,
+    EM_DASH,
+    EXTENSION_STRETCH_PCT,
     HTF_FLAG_MAX_DAYS,
     HTF_FLAG_MIN_DAYS,
     HTF_MAX_DIST_52W,
@@ -36,10 +38,23 @@ from screen_rules import (
     VCP_MIN_ABOVE_LOW_PCT,
     VCP_MIN_RS_PERCENTILE,
     VCP_RANGE_TIGHTEN,
+    annotate_board_metrics,
     assert_publishable,
+    board_session_status,
     classify_board,
     clip_text,
+    earnings_context,
+    extension_metrics,
+    format_optional_number,
+    is_missing,
+    last_completed_us_session,
+    realized_vol_pct,
+    regime_snapshot,
+    relative_strength_vs_benchmarks,
     sector_strength,
+    sma_stack_alignment,
+    thin_market_note,
+    tradability_from_chain,
 )
 
 start = time.time()
@@ -187,6 +202,29 @@ def safe_float(value, default=0.0):
         return float(value)
     except Exception:
         return default
+
+
+def optional_float(value):
+    try:
+        if value is None or pd.isna(value):
+            return None
+        out = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def fmt_price(value):
+    price = optional_float(value)
+    if price is None:
+        return EM_DASH
+    return f'{price:.2f}'
+
+
+def fmt_pct(value, digits=1):
+    return format_optional_number(value, digits=digits, suffix='%')
 
 
 def bs_gamma(spot, strike, years_to_expiry, iv):
@@ -462,7 +500,10 @@ def get_gamma_squeeze_for_ticker(ticker, stock_price, price_rows=None, history=N
     This is a radar only. yfinance does not reveal buy-at-ask, sweeps, BTO/STO,
     or real-time execution side.
     """
-    empty = {'score': 0, 'display': '-', 'contract': '', 'tags': '', 'premium': 0, 'vol_oi': 0, 'contracts': []}
+    empty = {
+        'score': 0, 'display': '-', 'contract': '', 'tags': '', 'premium': 0, 'vol_oi': 0, 'contracts': [],
+        'tradability': tradability_from_chain(None),
+    }
     symbol = yfinance_symbol(ticker)
     if not symbol or not stock_price or stock_price <= 0:
         return empty
@@ -487,6 +528,10 @@ def get_gamma_squeeze_for_ticker(ticker, stock_price, price_rows=None, history=N
     today = pd.Timestamp.utcnow().normalize().tz_localize(None)
     candidates = []
     option_rows = []
+    chain_volume = 0.0
+    chain_oi = 0.0
+    chain_seen = False
+    atm_spreads = []
     for exp in expiries:
         try:
             dte = int((pd.Timestamp(exp) - today).days)
@@ -509,6 +554,15 @@ def get_gamma_squeeze_for_ticker(ticker, stock_price, price_rows=None, history=N
                 oi = safe_float(option_row.get('openInterest'), 0.0)
                 volume = safe_float(option_row.get('volume'), 0.0)
                 iv = safe_float(option_row.get('impliedVolatility'), 0.0)
+                chain_seen = True
+                chain_volume += max(volume, 0.0)
+                chain_oi += max(oi, 0.0)
+                bid = safe_float(option_row.get('bid'), 0.0)
+                ask = safe_float(option_row.get('ask'), 0.0)
+                if strike > 0 and bid > 0 and ask >= bid:
+                    mid = (bid + ask) / 2.0
+                    if mid > 0:
+                        atm_spreads.append((abs(strike - stock_price), (ask - bid) / mid * 100.0))
                 exposure_contracts = oi
                 basis = 'OI'
                 if exposure_contracts < GAMMA_WALL_MIN_OI and oi <= 0 and volume >= GAMMA_WALL_MIN_OI:
@@ -577,9 +631,22 @@ def get_gamma_squeeze_for_ticker(ticker, stock_price, price_rows=None, history=N
             candidates.append(candidate)
 
     gamma_map = summarize_gamma_walls(option_rows, stock_price, average_dollar_volume(price_rows))
+    tradability = tradability_from_chain(None)
+    if chain_seen:
+        atm_spread = None
+        if atm_spreads:
+            nearest = min(dist for dist, _spread in atm_spreads)
+            near_spreads = [spread for dist, spread in atm_spreads if dist <= nearest + 1e-9]
+            atm_spread = sum(near_spreads) / len(near_spreads)
+        tradability = tradability_from_chain({
+            'total_volume': chain_volume,
+            'total_oi': chain_oi,
+            'atm_spread_pct': atm_spread,
+        })
 
     if not candidates:
         empty['map'] = gamma_map
+        empty['tradability'] = tradability
         return empty
 
     candidates = sorted(candidates, key=lambda c: (c['premium'], c['score']), reverse=True)[:12]
@@ -599,6 +666,7 @@ def get_gamma_squeeze_for_ticker(ticker, stock_price, price_rows=None, history=N
         'call_share_equiv': int(primary.get('call_share_equiv') or ((primary.get('volume') or 0) * 100)),
         'contracts': candidates,
         'map': gamma_map,
+        'tradability': tradability,
     }
 
 
@@ -673,6 +741,19 @@ def gamma_data_from_history(history):
         }
     return out
 
+# Yahoo fills these discrete values when a live implied volatility is missing.
+YAHOO_PLACEHOLDER_IVS = (
+    1e-05, 0.003916, 0.007822, 0.015635, 0.03126, 0.062509, 0.125009, 0.250007, 0.500005,
+)
+
+
+def is_placeholder_iv(iv):
+    value = optional_float(iv)
+    if value is None or value <= 0:
+        return True
+    return any(abs(value - dummy) < 1e-6 for dummy in YAHOO_PLACEHOLDER_IVS)
+
+
 def get_iv_for_ticker(ticker):
     symbol = yfinance_symbol(ticker)
     if not symbol:
@@ -683,18 +764,37 @@ def get_iv_for_ticker(ticker):
             t = yf.Ticker(symbol)
             stock_price = t.info.get('regularMarketPrice', 0)
             if stock_price <= 0:
+                stock_price = optional_float(getattr(t, 'fast_info', {}).get('lastPrice') if hasattr(t, 'fast_info') else None) or 0
+            if stock_price <= 0:
                 return None
-            opt = t.option_chain()
-            if opt.calls is None or len(opt.calls) == 0:
+            expiries = list(t.options or [])[:6]
+            if not expiries:
                 return None
-            active = opt.calls
-            if len(active) == 0:
+            best = None
+            for exp in expiries:
+                try:
+                    opt = t.option_chain(exp)
+                except Exception:
+                    continue
+                if opt.calls is None or len(opt.calls) == 0:
+                    continue
+                active = opt.calls.copy()
+                active['dist'] = abs(active['strike'] - stock_price)
+                active = active.sort_values('dist')
+                for _, option_row in active.head(8).iterrows():
+                    iv = optional_float(option_row.get('impliedVolatility'))
+                    bid = optional_float(option_row.get('bid')) or 0.0
+                    ask = optional_float(option_row.get('ask')) or 0.0
+                    if is_placeholder_iv(iv):
+                        continue
+                    score = (0 if bid > 0 and ask >= bid else 1, abs(float(option_row.get('strike')) - stock_price))
+                    if best is None or score < best[0]:
+                        best = (score, iv)
+                if best is not None and best[0][0] == 0:
+                    break
+            if best is None:
                 return None
-            active = active.copy()
-            active['dist'] = abs(active['strike'] - stock_price)
-            atm_idx = active['dist'].idxmin()
-            iv = active.loc[atm_idx].get('impliedVolatility', 0)
-            return iv * 100 if iv > 0 else None
+            return best[1] * 100
         except Exception as e:
             if attempt < 2:
                 time.sleep(2)  # Wait before retry
@@ -776,19 +876,59 @@ def render_gamma_wall_card(gamma_map, adr):
 
 
 
-def get_benchmark_6m_perf(symbol='SPY'):
+def get_benchmark_history(symbol='SPY', period='1y'):
     try:
-        hist = yf.Ticker(symbol).history(period='6mo', auto_adjust=True)
-        if hist is None or hist.empty or len(hist) < 2:
-            return 0.0
-        start_close = safe_float(hist['Close'].iloc[0], 0.0)
-        end_close = safe_float(hist['Close'].iloc[-1], 0.0)
-        if start_close <= 0 or end_close <= 0:
-            return 0.0
-        return (end_close / start_close - 1) * 100
+        hist = yf.Ticker(symbol).history(period=period, auto_adjust=True)
+        if hist is None or hist.empty:
+            return None
+        return hist
     except Exception as e:
-        print(f"WARNING: failed to fetch {symbol} 6M benchmark: {e}")
-        return 0.0
+        print(f"WARNING: failed to fetch {symbol} history: {e}")
+        return None
+
+
+def perf_from_history(hist, sessions):
+    if hist is None or getattr(hist, 'empty', True) or len(hist) < sessions + 1:
+        return None
+    start_close = optional_float(hist['Close'].iloc[-(sessions + 1)])
+    end_close = optional_float(hist['Close'].iloc[-1])
+    if start_close is None or end_close is None or start_close <= 0 or end_close <= 0:
+        return None
+    return (end_close / start_close - 1) * 100
+
+
+def get_benchmark_6m_perf(symbol='SPY', hist=None):
+    history = hist if hist is not None else get_benchmark_history(symbol, period='6mo')
+    if history is None or getattr(history, 'empty', True) or len(history) < 2:
+        print(f"WARNING: {symbol} 6M benchmark unavailable")
+        return None
+    start_close = optional_float(history['Close'].iloc[0])
+    end_close = optional_float(history['Close'].iloc[-1])
+    if start_close is None or end_close is None or start_close <= 0 or end_close <= 0:
+        print(f"WARNING: {symbol} 6M benchmark unavailable")
+        return None
+    return (end_close / start_close - 1) * 100
+
+
+def session_date_from_history(hist):
+    if hist is None or getattr(hist, 'empty', True):
+        return None
+    try:
+        stamp = pd.Timestamp(hist.index[-1])
+        if stamp.tzinfo is None:
+            return stamp.date()
+        return stamp.tz_convert('America/New_York').date()
+    except Exception:
+        return None
+
+
+def sma_from_history(hist, window):
+    if hist is None or getattr(hist, 'empty', True) or len(hist) < window:
+        return None
+    closes = [optional_float(v) for v in hist['Close'].iloc[-window:]]
+    if any(v is None or v <= 0 for v in closes):
+        return None
+    return sum(closes) / float(window)
 
 
 def fmt_yfinance_datetime(value):
@@ -897,12 +1037,14 @@ def get_price_and_adr(ticker, days=90, period=None):
 
 price_data = {}
 adr_data = {}
+full_bars = {}
 business_summaries = {}
 
 def load_pattern_bars(ticker):
     prices, adr = get_price_and_adr(ticker, period='2y')
     if not prices:
         return None
+    full_bars[ticker] = prices
     price_data[ticker] = prices[-90:]
     if adr and adr > 0:
         adr_data[ticker] = adr
@@ -945,8 +1087,42 @@ all_stocks = all_stocks[all_stocks['name'].notna()]
 all_stocks = all_stocks[all_stocks['name'].astype(str).str.strip() != '']
 all_stocks = all_stocks[~all_stocks['name'].astype(str).str.lower().isin(['nan', 'none'])]
 
-spy_perf = get_benchmark_6m_perf('SPY')
-print(f"SPY 6M benchmark (context only, not the RS figure): {spy_perf:.1f}%")
+spy_hist = get_benchmark_history('SPY', period='1y')
+qqq_hist = get_benchmark_history('QQQ', period='1y')
+try:
+    benchmarks = scan_benchmarks()
+except Exception as exc:
+    print(f"WARNING: benchmark scanner fetch failed: {exc}")
+    benchmarks = {'SPY': {}, 'QQQ': {}}
+
+for symbol, hist in (('SPY', spy_hist), ('QQQ', qqq_hist)):
+    item = benchmarks.setdefault(symbol, {})
+    if optional_float(item.get('close')) is None and hist is not None:
+        item['close'] = optional_float(hist['Close'].iloc[-1])
+    if optional_float(item.get('SMA10')) is None:
+        item['SMA10'] = sma_from_history(hist, 10)
+    if optional_float(item.get('SMA20')) is None:
+        item['SMA20'] = sma_from_history(hist, 20)
+    if optional_float(item.get('Perf.1M')) is None:
+        item['Perf.1M'] = perf_from_history(hist, 21)
+    if optional_float(item.get('Perf.3M')) is None:
+        item['Perf.3M'] = perf_from_history(hist, 63)
+    if optional_float(item.get('Perf.6M')) is None:
+        item['Perf.6M'] = get_benchmark_6m_perf(symbol, hist=hist)
+
+spy_perf = optional_float((benchmarks.get('SPY') or {}).get('Perf.6M'))
+if spy_perf is None:
+    spy_perf = get_benchmark_6m_perf('SPY', hist=spy_hist)
+spy_perf_text = EM_DASH if spy_perf is None else f"{spy_perf:.1f}%"
+print(f"SPY 6M benchmark (context only, not the RS figure): {spy_perf_text}")
+
+session_date = session_date_from_history(spy_hist) or last_completed_us_session()
+session_status = board_session_status(session_date)
+print(
+    f"Board session close: {session_status.get('session_date') or 'unknown'}; "
+    f"expected {session_status.get('expected_session')}; "
+    f"sessions behind {session_status.get('sessions_behind')}"
+)
 
 assert_publishable(
     universe_total=universe_stats['scanner_total'],
@@ -955,6 +1131,9 @@ assert_publishable(
     scored_rs=universe_stats['scored_rs'],
     board_count=len(all_stocks),
 )
+thin_note = thin_market_note(len(all_stocks))
+if thin_note:
+    print(f"{thin_note}. Publishing because universe and data checks passed.")
 
 print(f"Total unique stocks: {len(all_stocks)}")
 vcp_count = int(all_stocks['is_vcp'].sum())
@@ -973,24 +1152,42 @@ def clean_industry_label(value):
 # Pattern checks already filled price_data / adr_data for VCP, QL, and HTF names.
 print(f"Fetching price history for names not already loaded ({len(price_data)} cached)...")
 for i, ticker in enumerate(all_stocks['ticker'].tolist()):
-    if ticker in price_data:
+    row = all_stocks.loc[all_stocks['ticker'] == ticker]
+    needs_sma200 = True
+    if not row.empty:
+        needs_sma200 = optional_float(row.iloc[0].get('SMA200')) is None or optional_float(row.iloc[0].get('SMA9')) is None
+    if ticker in price_data and not needs_sma200:
         continue
-    prices, adr = get_price_and_adr(ticker, 90)
+    # 52-week-only names used to get ~90 days, which cannot support SMA200.
+    prices, adr = get_price_and_adr(ticker, period='2y' if needs_sma200 or ticker not in price_data else None, days=90)
     if prices:
-        price_data[ticker] = prices
+        full_bars[ticker] = prices
+        price_data[ticker] = prices[-90:]
+        if needs_sma200 and not row.empty:
+            closes = [bar.get('close') for bar in prices]
+            idx = all_stocks.index[all_stocks['ticker'] == ticker]
+            for window, column in ((9, 'SMA9'), (10, 'SMA10'), (20, 'SMA20'), (50, 'SMA50'), (200, 'SMA200')):
+                if optional_float(all_stocks.loc[idx, column].iloc[0] if column in all_stocks.columns else None) is None and len(closes) >= window:
+                    all_stocks.loc[idx, column] = sum(closes[-window:]) / float(window)
     if adr and adr > 0:
         adr_data[ticker] = adr
     if (i + 1) % 20 == 0:
         print(f"  {i+1}/{len(all_stocks)}...")
 print(f"Got price data for {len(price_data)} stocks, ADR for {len(adr_data)} stocks")
 
+all_stocks = annotate_board_metrics(
+    all_stocks,
+    benchmarks=benchmarks,
+    as_of=session_date,
+    bars_by_ticker=full_bars,
+)
+
 print("Fetching IV data...")
 iv_data = {}
 for i, ticker in enumerate(all_stocks['ticker'].tolist()):
     iv = get_iv_for_ticker(ticker)
-    if iv is not None:
-        if iv is not None and iv > 0:
-            iv_data[ticker] = iv
+    if iv is not None and iv >= 5:
+        iv_data[ticker] = iv
     if (i + 1) % 10 == 0:
         print(f"  IV: {i+1}/{len(all_stocks)} stocks...")
     time.sleep(0.5)  # Rate limiting - increased delay
@@ -1000,10 +1197,12 @@ print(f"Got IV for {len(iv_data)} stocks")
 print("Fetching gamma squeeze candidates...")
 gamma_history = load_gamma_history()
 gamma_data = {}
+tradability_data = {}
 for i, row in enumerate(all_stocks.itertuples()):
     ticker = getattr(row, 'ticker')
-    close = safe_float(getattr(row, 'close', 0), 0.0)
+    close = optional_float(getattr(row, 'close', None))
     gamma = get_gamma_squeeze_for_ticker(ticker, close, price_data.get(ticker, []), gamma_history)
+    tradability_data[ticker] = (gamma or {}).get('tradability') or tradability_from_chain(None)
     if gamma and (gamma.get('score', 0) > 0 or (gamma.get('map') or {}).get('max_strength', 0) > 0):
         gamma_data[ticker] = gamma
     if (i + 1) % 10 == 0:
@@ -1061,26 +1260,44 @@ def make_row(row, price_data, anim_delay=0):
     ticker_link = (
         f'<a class="ticker-link" href="{tv_href}" target="_blank" rel="noopener noreferrer">{ticker_display}</a>'
     )
-    close = float(row['close'])
-    dist_52w = safe_float(row.get('dist_52w', row.get('dist_high')), 0.0)
-    high_52w = safe_float(row.get('price_52_week_high'), 0.0)
+    close = optional_float(row.get('close'))
+    close_display = fmt_price(close)
+    dist_52w = optional_float(row.get('dist_52w', row.get('dist_high')))
+    dist_attr = '' if dist_52w is None else f'{dist_52w:.1f}'
+    price_attr = '' if close is None else f'{close}'
+    high_52w = optional_float(row.get('price_52_week_high'))
     is_52w_high = bool(row.get('is_52w_high', False))
-    perf_6m = safe_float(row['Perf.6M'], 0.0)
-    tv_adr = safe_float(row.get('ADR'), 0.0)
-    yf_adr = adr_data.get(ticker)
-    adr = tv_adr if tv_adr > 0 else safe_float(yf_adr, 0.0)
-    rs_number = safe_float(row.get('rs_rating', row.get('RS')), None)
+    perf_6m = optional_float(row.get('Perf.6M'))
+    tv_adr = optional_float(row.get('ADR'))
+    yf_adr = optional_float(adr_data.get(ticker))
+    adr = tv_adr if tv_adr is not None and tv_adr > 0 else (yf_adr or 0.0)
+    rs_number = optional_float(row.get('rs_rating', row.get('RS')))
     if rs_number is None:
-        rs_display = '-'
+        rs_display = EM_DASH
         rs_attr = 0.0
         rs_color = 'negative'
     else:
         rs_display = f'{rs_number:.0f}'
         rs_attr = rs_number
         rs_color = 'positive' if rs_number >= VCP_MIN_RS_PERCENTILE else 'negative'
+    rs_vs = relative_strength_vs_benchmarks(
+        row.get('Perf.1M'), row.get('Perf.3M'), row.get('ATRP') or row.get('ADR'), benchmarks
+    )
+    def _rs_bit(label, value, atr_value):
+        if value is None:
+            return f'{label} {EM_DASH}'
+        extra = f' ({atr_value:.1f} ATR)' if atr_value is not None else ''
+        return f'{label} {value:+.1f}%{extra}'
     rs_title = html.escape(
         'Percentile RS proxy (1-99) of weighted 1-month, 3-month, 6-month, and 12-month performance '
-        'inside the liquid universe. Not the IBD RS Rating, and not 6-month return minus SPY.',
+        'inside the liquid universe. Not the IBD RS Rating. '
+        + 'True RS vs benchmarks: '
+        + '; '.join([
+            _rs_bit('1M vs SPY', rs_vs.get('rs_1m_spy'), rs_vs.get('rs_1m_spy_atr')),
+            _rs_bit('3M vs SPY', rs_vs.get('rs_3m_spy'), rs_vs.get('rs_3m_spy_atr')),
+            _rs_bit('1M vs QQQ', rs_vs.get('rs_1m_qqq'), rs_vs.get('rs_1m_qqq_atr')),
+            _rs_bit('3M vs QQQ', rs_vs.get('rs_3m_qqq'), rs_vs.get('rs_3m_qqq_atr')),
+        ]),
         quote=True,
     )
     ql_pct = safe_float(row.get('ql_pct'), None)
@@ -1094,8 +1311,8 @@ def make_row(row, price_data, anim_delay=0):
     chart_id = "chart_" + ticker.replace(':', '_')
     price_json = json.dumps(price_data.get(ticker, []), allow_nan=False)
     iv_val = iv_data.get(ticker)
-    iv_attr = f'{iv_val:.4f}' if iv_val is not None else '0'
-    if iv_val is not None and iv_val >= 1:
+    iv_attr = f'{iv_val:.4f}' if iv_val is not None else ''
+    if iv_val is not None and iv_val >= 5:
         iv_pct = iv_val  # already * 100
         if iv_pct >= 100:
             iv_class = "high"
@@ -1106,7 +1323,19 @@ def make_row(row, price_data, anim_delay=0):
         iv_display = f"{iv_pct:.0f}%"
     else:
         iv_class = "none"
-        iv_display = "-"
+        iv_display = EM_DASH
+    closes_for_hv = [bar.get('close') for bar in (full_bars.get(ticker) or price_data.get(ticker) or [])]
+    hv_pct = realized_vol_pct(closes_for_hv)
+    hv_display = f"HV {hv_pct:.0f}%" if hv_pct is not None and hv_pct > 0 else ''
+    if iv_val is not None and hv_pct is not None and hv_pct > 0:
+        iv_hv_title = html.escape(
+            f"ATM implied volatility {iv_val:.1f}% versus {hv_pct:.1f}% realised volatility from the last 20 daily closes.",
+            quote=True,
+        )
+    elif hv_pct is not None:
+        iv_hv_title = html.escape(f"ATM IV unavailable. Realised volatility {hv_pct:.1f}%.", quote=True)
+    else:
+        iv_hv_title = "ATM IV and realised volatility unavailable."
     gamma = gamma_data.get(ticker, {'score': 0, 'display': '-', 'contract': '', 'tags': '', 'contracts': []})
     gamma_score_val = int(gamma.get('score', 0) or 0)
     gamma_class = "high" if gamma_score_val >= 80 else "med" if gamma_score_val >= 60 else "low" if gamma_score_val > 0 else "none"
@@ -1171,7 +1400,7 @@ def make_row(row, price_data, anim_delay=0):
     if float_shares:
         call_float_title = html.escape(f"Displayed contract volume share-equivalent: {call_share_equiv:,} shares ({contract_call_volume:,} contracts) / float {float_shares:,}. Not delta-adjusted.", quote=True)
     else:
-        call_float_title = "Call/Float unavailable: missing float shares or no displayed gamma contract. Not delta-adjusted."
+        call_float_title = html.escape("Call/Float unavailable: missing float shares or no displayed gamma contract. Not delta-adjusted.", quote=True)
     sector_raw = clean_industry_label(row.get('sector', '-'))
     industry_raw = clean_industry_label(row.get('industry', '-'))
     sector = html.escape(sector_raw)
@@ -1179,9 +1408,40 @@ def make_row(row, price_data, anim_delay=0):
     sector_attr = html.escape(sector_raw, quote=True)
     industry_attr = html.escape(industry_raw, quote=True)
     
-    perf_color = "positive" if perf_6m > 0 else "negative"
+    perf_color = "positive" if perf_6m is not None and perf_6m > 0 else "negative"
+    close_text = f"${close:.2f}" if close is not None else EM_DASH
+    high_text = f"${high_52w:.2f}" if high_52w is not None else EM_DASH
     high52_title = html.escape(
-        f"Close ${close:.2f} is within {NEAR_52W_MAX_DIST:.1f}% of TradingView's 52-week high ${high_52w:.2f}. All-time high is not the gate.",
+        f"Close {close_text} is within {NEAR_52W_MAX_DIST:.1f}% of TradingView's 52-week high {high_text}. All-time high is not the gate.",
+        quote=True,
+    )
+    stack = sma_stack_alignment(row.get('SMA9'), row.get('SMA20'), row.get('SMA50'), row.get('SMA200'))
+    stack_title = html.escape(stack['detail'] + '. Not a setup gate; flag pullbacks can dip SMA9 through SMA20.', quote=True)
+    earn = earnings_context(row.get('earnings_release_next_date'), as_of=session_date)
+    earn_title = html.escape(
+        (
+            f"Next earnings {earn['date']}. Typical options hold is 2-4 weeks."
+            if earn['date'] else
+            'Next earnings date is unknown. Missing data is not treated as no earnings.'
+        ),
+        quote=True,
+    )
+    bars = full_bars.get(ticker) or price_data.get(ticker) or []
+    lows = [optional_float(bar.get('low')) for bar in bars[-20:]]
+    lows = [v for v in lows if v is not None]
+    ext = extension_metrics(close, row.get('SMA10'), row.get('SMA20'), row.get('SMA50'), row.get('ADR') or adr, min(lows) if lows else None)
+    ext_title = html.escape(
+        'Distance from SMA10/20/50 in ADR units: '
+        f"SMA10 {format_optional_number(ext.get('sma10_adr'), 1)}; "
+        f"SMA20 {format_optional_number(ext.get('sma20_adr'), 1)}; "
+        f"SMA50 {format_optional_number(ext.get('sma50_adr'), 1)}. "
+        f"Stretched flag is {EXTENSION_STRETCH_PCT:.0f}% or more above SMA50 or the 20-session low.",
+        quote=True,
+    )
+    trade = tradability_data.get(ticker) or tradability_from_chain(None)
+    trade_title = html.escape(
+        'Options tradability from the same chain used for gamma: total volume, open interest, and ATM bid/ask spread. '
+        + trade.get('label', 'options unknown'),
         quote=True,
     )
 
@@ -1217,14 +1477,45 @@ def make_row(row, price_data, anim_delay=0):
         badges.append(f'<span class="strategy-badge strategy-high52" title="{high52_title}">52W High</span>')
         classes.append('strategy-high52')
         strat_list.append('High52')
-    # Squeeze badges stay in the data attributes for the Squeeze list. They are not drawn on the card.
+    stack_class = {
+        'aligned': 'strategy-sma-aligned',
+        'near': 'strategy-sma-near',
+        'partial': 'strategy-sma-partial',
+        'none': 'strategy-sma-none',
+        'unknown': 'strategy-sma-unknown',
+    }.get(stack['state'], 'strategy-sma-unknown')
+    badges.append(f'<span class="strategy-badge {stack_class}" title="{stack_title}">{html.escape(stack["label"])}</span>')
+    earn_class = 'strategy-earn-soon' if earn['in_hold_window'] else ('strategy-earn-unknown' if earn['status'] == 'unknown' else 'strategy-earn')
+    badges.append(f'<span class="strategy-badge {earn_class}" title="{earn_title}">{html.escape(earn["label"])}</span>')
+    if ext.get('extended'):
+        badges.append(f'<span class="strategy-badge strategy-extended" title="{ext_title}">Extended</span>')
+    elif ext.get('sma20_adr') is not None:
+        badges.append(f'<span class="strategy-badge strategy-ext-ok" title="{ext_title}">Ext {ext["sma20_adr"]:.1f} ADR</span>')
+    trade_class = {
+        'tradable': 'strategy-opt-ok',
+        'thin': 'strategy-opt-thin',
+        'unknown': 'strategy-opt-unknown',
+    }.get(trade.get('status'), 'strategy-opt-unknown')
+    badges.append(f'<span class="strategy-badge {trade_class}" title="{trade_title}">{html.escape(trade.get("label") or "options unknown")}</span>')
     if gamma_score_val >= 60:
+        badges.append(
+            f'<span class="strategy-badge strategy-gamma squeeze-reason" title="{gamma_title}">Gamma Squeeze</span>'
+        )
         strat_list.append('Gamma')
     if short_fuel in ('High', 'Very High'):
+        badges.append(
+            f'<span class="strategy-badge strategy-short squeeze-reason" title="{short_title}">Short Fuel</span>'
+        )
         strat_list.append('ShortFuel')
     if call_float_pct is not None and call_float_pct >= 5:
+        badges.append(
+            f'<span class="strategy-badge strategy-callfloat squeeze-reason" title="{call_float_title}">Call/Float</span>'
+        )
         strat_list.append('CallFloat')
     if gamma_wall_score_val >= 60:
+        badges.append(
+            f'<span class="strategy-badge strategy-gammawall squeeze-reason" title="{gamma_wall_title}">Gamma Wall</span>'
+        )
         strat_list.append('GammaWall')
     
     badges_str = ''.join(badges)
@@ -1234,9 +1525,10 @@ def make_row(row, price_data, anim_delay=0):
     squeeze_keys = {'Gamma', 'GammaWall', 'ShortFuel', 'CallFloat'}
     data_setup = '1' if any(name in setup_keys for name in strat_list) else '0'
     data_squeeze = '1' if any(name in squeeze_keys for name in strat_list) else '0'
+    sma_attr = html.escape(str(stack['state']), quote=True)
     
     return f'''
-    <div class="stock-row {classes_str}" data-symbol="{symbol_attr}" data-sector="{sector_attr}" data-industry="{industry_attr}" data-strategies="{data_strategies}" data-setup="{data_setup}" data-squeeze="{data_squeeze}" data-rs="{rs_attr:.1f}" data-iv="{iv_attr}" data-gamma="{gamma_score_val}" data-wall="{gamma_wall_score_val}" data-gexnet="{net_gex_value:.2f}" data-short="{short_float if short_float is not None else 0}" data-callfloat="{call_float_pct if call_float_pct is not None else 0}" data-price="{close}" data-dist="{dist_52w:.1f}">
+    <div class="stock-row {classes_str}" data-symbol="{symbol_attr}" data-sector="{sector_attr}" data-industry="{industry_attr}" data-strategies="{data_strategies}" data-setup="{data_setup}" data-squeeze="{data_squeeze}" data-sma="{sma_attr}" data-rs="{rs_attr:.1f}" data-iv="{iv_attr}" data-gamma="{gamma_score_val}" data-wall="{gamma_wall_score_val}" data-gexnet="{net_gex_value:.2f}" data-short="{short_float if short_float is not None else 0}" data-callfloat="{call_float_pct if call_float_pct is not None else 0}" data-price="{price_attr}" data-dist="{dist_attr}">
         <div class="chart-side">
             <div class="chart-cell" id="{chart_id}"><div class="chart-legend" aria-hidden="true"><span class="legend-sma">SMA 8</span><span class="legend-ema">EMA 20</span></div></div>
             <script type="application/json" class="chart-data">{price_json}</script>
@@ -1249,8 +1541,8 @@ def make_row(row, price_data, anim_delay=0):
                 {summary_html}
             </div>
             <div class="mobile-primary-metrics">
-                <div class="stock-price">${close:.2f}</div>
-                <div class="metric iv-metric">IV<br><span class="iv-value iv-{iv_class}">{iv_display}</span></div>
+                <div class="stock-price">{'$' + close_display if close is not None else EM_DASH}</div>
+                <div class="metric iv-metric" title="{iv_hv_title}">IV<br><span class="iv-value iv-{iv_class}">{iv_display}</span>{f'<span class="hv-value">{hv_display}</span>' if hv_display else ''}</div>
                 <div class="metric" title="{rs_title}">RS<br><span class="{rs_color}">{rs_display}</span></div>
             </div>
         </div>
@@ -1258,7 +1550,52 @@ def make_row(row, price_data, anim_delay=0):
 
 all_rows = ''.join([make_row(row, price_data, i*0.05) for i, (_, row) in enumerate(all_stocks.iterrows())])
 
-strength = sector_strength(all_stocks['sector'].tolist())
+def _ma_side(price, average):
+    if price is None or average is None:
+        return EM_DASH
+    return 'above' if price >= average else 'below'
+
+
+def render_regime_line(symbol):
+    item = benchmarks.get(symbol) or {}
+    snap = regime_snapshot(symbol, item.get('close'), item.get('SMA10'), item.get('SMA20'), as_of=session_status.get('session_date'))
+    close_text = fmt_price(snap['close'])
+    sma10_text = fmt_price(snap['sma10'])
+    sma20_text = fmt_price(snap['sma20'])
+    as_of = snap.get('as_of') or EM_DASH
+    flag = ''
+    css = 'regime-ok'
+    if snap['below_both'] is True:
+        css = 'regime-risk'
+        flag = ' · below both SMA10 and SMA20'
+        if symbol == 'QQQ':
+            flag += ' · no new momentum long initiates'
+    elif snap['below_both'] is None:
+        css = 'regime-unknown'
+        flag = ' · averages unavailable'
+    return (
+        f'<div class="regime-line {css}"><strong>{html.escape(symbol)}</strong> '
+        f'{close_text} vs SMA10 {sma10_text} ({_ma_side(snap["close"], snap["sma10"])}) / '
+        f'SMA20 {sma20_text} ({_ma_side(snap["close"], snap["sma20"])})'
+        f'{html.escape(flag)} · as of {html.escape(str(as_of))}</div>'
+    )
+
+
+regime_html = (
+    '<div class="regime-banner">'
+    + render_regime_line('SPY')
+    + render_regime_line('QQQ')
+    + '</div>'
+)
+thin_html = f'<div class="thin-note">{html.escape(thin_note)}</div>' if thin_note else ''
+session_label = session_status.get('session_date') or 'unknown'
+stale_hidden = '' if session_status.get('stale') else ' hidden'
+stale_html = (
+    f'<div class="stale-warning" id="staleWarning" data-session="{html.escape(str(session_label), quote=True)}"{stale_hidden}>'
+    f'Stale board: session close {html.escape(str(session_label))} is more than one trading session behind.</div>'
+)
+
+strength = sector_strength(all_stocks['sector'].tolist() if len(all_stocks) and 'sector' in all_stocks.columns else [])
 pills = []
 for sector_label, count in strength:
     sector_attr = html.escape(sector_label, quote=True)
@@ -1332,6 +1669,8 @@ body::before{{
     display:flex;
     justify-content:space-between;
     align-items:center;
+    flex-wrap:wrap;
+    gap:8px 16px;
     border-bottom:1px solid var(--border);
     box-shadow:0 2px 12px rgba(0,0,0,0.3);
 }}
@@ -1360,7 +1699,9 @@ body::before{{
     display:flex;
     flex-direction:row;
     align-items:center;
-    gap:16px;
+    flex-wrap:wrap;
+    gap:8px 16px;
+    min-width:0;
 }}
 
 .header-meta p{{
@@ -1371,6 +1712,31 @@ body::before{{
 .header-meta p span{{
     color:var(--accent);
 }}
+
+.regime-banner,.thin-note,.stale-warning{{
+    padding:10px 24px;
+    border-bottom:1px solid var(--border);
+    font-size:12px;
+    line-height:1.45;
+}}
+.regime-banner{{background:#10131a}}
+.regime-line{{color:var(--text-secondary)}}
+.regime-line strong{{color:var(--text-primary);margin-right:6px}}
+.regime-ok{{color:#b7bdc9}}
+.regime-risk{{color:#ffb4bc;font-weight:700}}
+.regime-unknown{{color:var(--text-muted)}}
+.thin-note{{background:rgba(255,159,67,0.12);color:#ffcc80;font-weight:700}}
+.stale-warning{{background:rgba(255,71,87,0.16);color:#ff9aa5;font-weight:700}}
+.strategy-badge.strategy-sma-aligned{{background:#14532d;color:#bbf7d0}}
+.strategy-badge.strategy-sma-near{{background:#3f3f1d;color:#fde68a}}
+.strategy-badge.strategy-sma-partial,.strategy-badge.strategy-sma-none{{background:#1f2937;color:#d1d5db}}
+.strategy-badge.strategy-sma-unknown,.strategy-badge.strategy-earn-unknown,.strategy-badge.strategy-opt-unknown{{background:#111827;color:#9ca3af;border:1px solid var(--border)}}
+.strategy-badge.strategy-earn{{background:#1e293b;color:#cbd5e1}}
+.strategy-badge.strategy-earn-soon{{background:#7f1d1d;color:#fecaca}}
+.strategy-badge.strategy-extended{{background:#9a3412;color:#ffedd5}}
+.strategy-badge.strategy-ext-ok{{background:#1e293b;color:#93c5fd}}
+.strategy-badge.strategy-opt-ok{{background:#164e63;color:#a5f3fc}}
+.strategy-badge.strategy-opt-thin{{background:#3f3f46;color:#e4e4e7}}
 
 .info-btn{{
     background:transparent;
@@ -1759,6 +2125,22 @@ body::before{{
     padding:4px 10px;
     border-radius:4px;
     display:inline-block;
+    white-space:nowrap;
+}}
+
+.iv-metric{{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:2px;
+}}
+
+.hv-value{{
+    font-size:11px;
+    font-weight:700;
+    color:var(--text-secondary);
+    white-space:nowrap;
+    line-height:1.2;
 }}
 
 .iv-high{{background:var(--red);color:#fff}}
@@ -1772,11 +2154,14 @@ body::before{{
 .strategy-badge{{
     padding:3px 8px;
     border-radius:4px;
-    font-size:9px;
+    font-size:11px;
     font-weight:700;
     text-transform:uppercase;
     letter-spacing:0.5px;
 }}
+
+.squeeze-reason{{display:none}}
+body.mode-squeeze .squeeze-reason{{display:inline-block}}
 
 .strategy-badge.strategy-vcp{{background:var(--blue)}}
 .strategy-badge.strategy-qullamaggie{{background:var(--red)}}
@@ -2055,7 +2440,7 @@ body::before{{
     z-index:5;
     display:flex;
     gap:8px;
-    font-size:9px;
+    font-size:11px;
     font-weight:700;
     letter-spacing:0.2px;
     pointer-events:none;
@@ -2090,14 +2475,42 @@ body::before{{
     box-shadow:0 24px 64px rgba(0,0,0,0.5);
 }}
 
+.modal-head{{
+    position:sticky;
+    top:0;
+    z-index:3;
+    display:flex;
+    align-items:flex-start;
+    justify-content:space-between;
+    gap:12px;
+    margin:-8px -8px 16px;
+    padding:8px;
+    background:linear-gradient(145deg, var(--bg-secondary), var(--bg-card));
+}}
+
 .modal-title{{
     font-size:22px;
     font-weight:700;
     color:var(--text-primary);
-    margin-bottom:24px;
+    margin-bottom:0;
     display:flex;
     align-items:center;
     gap:10px;
+}}
+
+.modal-close-x{{
+    flex:none;
+    min-width:44px;
+    min-height:44px;
+    padding:8px 12px;
+    border-radius:8px;
+    border:1px solid var(--border);
+    background:var(--bg-card);
+    color:var(--text-primary);
+    font-family:inherit;
+    font-size:14px;
+    font-weight:700;
+    cursor:pointer;
 }}
 
 .modal-title::before{{
@@ -2151,29 +2564,38 @@ body::before{{
 
     .header{{
         position:relative;
-        flex-direction:row;
-        gap:10px;
+        display:grid;
+        grid-template-columns:minmax(0, 1fr) auto;
+        grid-template-areas:
+            "title info"
+            "meta meta";
+        gap:8px 10px;
         text-align:left;
         padding:10px 14px;
         align-items:center;
     }}
     .header::before{{width:100%;height:2px;top:0}}
-    .header h1{{font-size:15px;white-space:nowrap}}
+    .header h1{{font-size:16px;white-space:nowrap;grid-area:title}}
     .header-meta{{
-        margin-left:auto;
+        grid-area:meta;
+        margin-left:0;
         gap:4px;
-        align-items:flex-end;
+        align-items:flex-start;
         flex-direction:column;
+        max-width:100%;
     }}
-    .header-meta p{{font-size:9px;line-height:1.1}}
+    .header-meta p{{font-size:12px;line-height:1.3}}
     .info-btn{{
-        padding:6px 8px;
+        grid-area:info;
+        justify-self:end;
+        padding:8px 10px;
         font-size:0;
-        min-width:34px;
+        min-width:44px;
+        min-height:44px;
     }}
     .info-btn::before{{
         content:'ℹ️';
-        font-size:14px;
+        font-size:16px;
     }}
 
     .filter-section{{
@@ -2189,22 +2611,24 @@ body::before{{
     }}
     .filter-label{{
         grid-column:1 / -1;
-        font-size:9px;
-        letter-spacing:1.6px;
+        font-size:12px;
+        letter-spacing:1.2px;
         color:var(--accent);
     }}
     .filter-select{{
         width:100%;
         min-width:0;
+        min-height:44px;
         padding:10px 28px 10px 10px;
-        font-size:12px;
+        font-size:13px;
         border-radius:10px;
     }}
     .filter-input{{
         width:100%;
         min-width:0;
+        min-height:44px;
         padding:10px;
-        font-size:12px;
+        font-size:13px;
         border-radius:10px;
     }}
     .result-count{{
@@ -2218,12 +2642,19 @@ body::before{{
     }}
     .mode-btn{{
         flex:1;
+        min-height:44px;
         padding:10px 8px;
+        font-size:14px;
     }}
 
     .content{{padding:12px}}
     .sector-summary{{padding:8px 12px 10px}}
-    .sector-note{{font-size:10px}}
+    .sector-note{{font-size:12px}}
+    .sector-pill,.sector-clear{{
+        min-height:44px;
+        padding:10px 12px;
+        font-size:12px;
+    }}
 
     .stock-row{{
         flex-wrap:wrap;
@@ -2255,27 +2686,32 @@ body::before{{
     }}
     .stock-name{{
         font-size:16px;
-        line-height:1.15;
+        line-height:1.25;
         margin-bottom:6px;
-        white-space:nowrap;
-        overflow:hidden;
-        text-overflow:ellipsis;
+        white-space:normal;
+        overflow:visible;
+        text-overflow:unset;
     }}
     .stock-ticker{{
-        font-size:12px;
-        gap:5px;
+        font-size:13px;
+        gap:6px;
+    }}
+    .ticker-link{{
+        display:inline-flex;
+        align-items:center;
+        min-height:44px;
     }}
     .stock-sector{{
-        font-size:10px;
-        white-space:nowrap;
-        overflow:hidden;
-        text-overflow:ellipsis;
+        font-size:12px;
+        white-space:normal;
+        overflow:visible;
+        text-overflow:unset;
     }}
 
     .mobile-primary-metrics{{
         width:100%;
         display:grid;
-        grid-template-columns:1fr 72px 72px;
+        grid-template-columns:minmax(0, 1fr) minmax(96px, 1.15fr) 68px;
         gap:8px;
         align-items:stretch;
         order:2;
@@ -2303,6 +2739,8 @@ body::before{{
         padding:3px 6px;
         margin-top:2px;
     }}
+    .hv-value{{font-size:12px}}
+    .chart-legend{{font-size:11px}}
 
     .secondary-metrics{{
         width:100%;
@@ -2327,9 +2765,10 @@ body::before{{
     }}
 
     .strategy-badge{{
-        padding:3px 6px;
-        font-size:8px;
+        padding:4px 8px;
+        font-size:11px;
         border-radius:999px;
+        line-height:1.3;
     }}
 
     .gamma-contract-card{{
@@ -2379,7 +2818,7 @@ body::before{{
 
 @media (max-width:380px){{
     .mobile-primary-metrics{{
-        grid-template-columns:1fr 64px 64px;
+        grid-template-columns:minmax(0, 1fr) minmax(92px, 1.2fr) 60px;
     }}
     .stock-price{{font-size:19px}}
     .filter-section{{grid-template-columns:1fr}}
@@ -2387,15 +2826,18 @@ body::before{{
 }}
 </style>
 </head>
-<body>
+<body class="mode-setups">
 <div class="header">
     <h1>Trading <span>Screener</span></h1>
     <div class="header-meta">
-        <p>SPY 6M context: <span>{spy_perf:.1f}%</span> | <span>{len(all_stocks)}</span> stocks</p>
-        <p>Updated: {last_updated}</p>
+        <p>SPY 6M context: <span>{spy_perf_text}</span> | <span>{len(all_stocks)}</span> stocks</p>
+        <p>Session close: <span>{html.escape(str(session_label))}</span> | Updated: {last_updated}</p>
     </div>
     <button class="info-btn" onclick="showInfo()">ℹ️ Info</button>
 </div>
+{regime_html}
+{thin_html}
+{stale_html}
 <div class="filter-section">
     <div class="mode-toggle" role="tablist" aria-label="Board mode">
         <button type="button" class="mode-btn active" role="tab" id="modeSetups" aria-selected="true" data-mode="setups" onclick="setMode('setups')">Setups <span class="mode-count" id="setupCount"></span></button>
@@ -2408,6 +2850,11 @@ body::before{{
         <option value="Qullamaggie">Qullamaggie ({ql_count})</option>
         <option value="HTF">High Tight Flag ({htf_count})</option>
         <option value="High52">52W High ({high52_count})</option>
+    </select>
+    <select class="filter-select" id="smaFilter" onchange="filterChanged()">
+        <option value="all">SMA stack: all</option>
+        <option value="aligned">SMA stack aligned</option>
+        <option value="near">SMA aligned or near</option>
     </select>
     <select class="filter-select" id="sortFilter" onchange="sortChanged()">
         <option value="rs-desc" selected>RS ↓ (High to Low)</option>
@@ -2436,7 +2883,10 @@ body::before{{
 </div>
 <div class="modal" id="infoModal">
     <div class="modal-content">
-        <div class="modal-title">📊 Strategy Criteria</div>
+        <div class="modal-head">
+            <div class="modal-title">Strategy Criteria</div>
+            <button type="button" class="modal-close-x" onclick="closeInfo()" aria-label="Close strategy criteria">Close</button>
+        </div>
         <div class="modal-section">
             <h3>VCP (Volatility Contraction Pattern)</h3>
             <p>Price-only Minervini trend template plus contraction. Not a SEPA earnings screen.<br>
@@ -2474,7 +2924,10 @@ body::before{{
         <div class="modal-section">
             <h3>52W distance and RS</h3>
             <p>Distance to the 52-week high is still the near-high gate. It is kept on the row for the 52W sort and is not drawn as a metric. All-time high is not a gate for VCP, Qullamaggie, or High Tight Flag.<br>
-            RS is the 1–99 percentile proxy above. SPY's 6-month change in the header is market context, not the RS calculation.</p>
+            RS is the 1–99 percentile proxy above. SPY's 6-month change in the header is market context, not the RS calculation. Hover RS for 1-month and 3-month excess return versus SPY and QQQ, ATR-adjusted when ATR% is present.<br>
+            SMA stack is SMA9 &gt; SMA20 &gt; SMA50 &gt; SMA200. It is a badge and an optional filter, not a setup gate, because VCP and Qullamaggie flags often dip SMA9 through SMA20. Near means SMA20 &gt; SMA50 &gt; SMA200 and SMA9 is within 1.5% of SMA20.<br>
+            Next earnings uses TradingView `earnings_release_next_date`. Missing dates show as unknown. Earnings inside 28 days are flagged for a typical 2–4 week options hold.<br>
+            Options tradability uses the gamma chain: total volume, open interest, and ATM bid/ask spread. Missing chain data shows as unknown.</p>
         </div>
         <div class="modal-section">
             <h3>Names, links, and sectors</h3>
@@ -2729,6 +3182,8 @@ function rowInMode(row, mode) {{
 
 function setMode(mode) {{
     currentMode = mode === 'squeeze' ? 'squeeze' : 'setups';
+    document.body.classList.toggle('mode-squeeze', currentMode === 'squeeze');
+    document.body.classList.toggle('mode-setups', currentMode !== 'squeeze');
     document.querySelectorAll('.mode-btn').forEach(function(btn) {{
         var on = btn.getAttribute('data-mode') === currentMode;
         btn.classList.toggle('active', on);
@@ -2802,8 +3257,11 @@ function setSectorFilter(sector) {{
 
 function refreshSectorPills() {{
     var counts = {{}};
+    var filterEl = document.getElementById('strategyFilter');
+    var strategyFilter = filterEl ? filterEl.value : 'all';
+    var symbolQuery = getSymbolQuery();
     document.querySelectorAll('.stock-row').forEach(function(row) {{
-        if (!rowInMode(row, currentMode)) return;
+        if (!rowMatchesBaseFilters(row, strategyFilter, symbolQuery)) return;
         var sector = row.getAttribute('data-sector') || '';
         if (!sector || sector === '-') return;
         counts[sector] = (counts[sector] || 0) + 1;
@@ -2826,7 +3284,11 @@ function rowMatchesBaseFilters(row, strategyFilter, symbolQuery) {{
     var matchesStrategy = strategyFilter === 'all' || stratList.indexOf(strategyFilter) !== -1;
     var symbol = (row.getAttribute('data-symbol') || '').toUpperCase();
     var matchesSymbol = !symbolQuery || symbol.indexOf(symbolQuery) !== -1;
-    return matchesStrategy && matchesSymbol;
+    var smaFilter = document.getElementById('smaFilter');
+    var smaMode = smaFilter ? smaFilter.value : 'all';
+    var smaState = row.getAttribute('data-sma') || 'unknown';
+    var matchesSma = smaMode === 'all' || smaState === 'aligned' || (smaMode === 'near' && smaState === 'near');
+    return matchesStrategy && matchesSymbol && matchesSma;
 }}
 
 function rowMatchesFilters(row, strategyFilter, symbolQuery) {{
@@ -2864,33 +3326,47 @@ function showAllRows() {{
         }}
     }});
     
+    function symbolTie(a, b) {{
+        return (a.getAttribute('data-symbol') || '').localeCompare(b.getAttribute('data-symbol') || '');
+    }}
+    function cmpAttr(a, b, attr, desc) {{
+        var av = parseFloat(a.getAttribute(attr) || 0);
+        var bv = parseFloat(b.getAttribute(attr) || 0);
+        if (av !== bv) return desc ? bv - av : av - bv;
+        return symbolTie(a, b);
+    }}
     rows.sort(function(a, b) {{
         if (currentSort === 'rs-desc') {{
-            return parseFloat(b.getAttribute('data-rs') || 0) - parseFloat(a.getAttribute('data-rs') || 0);
+            return cmpAttr(a, b, 'data-rs', true);
         }} else if (currentSort === 'rs-asc') {{
-            return parseFloat(a.getAttribute('data-rs') || 0) - parseFloat(b.getAttribute('data-rs') || 0);
+            return cmpAttr(a, b, 'data-rs', false);
         }} else if (currentSort === 'iv-desc') {{
-            return parseFloat(b.getAttribute('data-iv') || 0) - parseFloat(a.getAttribute('data-iv') || 0);
+            return cmpAttr(a, b, 'data-iv', true);
         }} else if (currentSort === 'iv-asc') {{
-            return parseFloat(a.getAttribute('data-iv') || 0) - parseFloat(b.getAttribute('data-iv') || 0);
+            return cmpAttr(a, b, 'data-iv', false);
         }} else if (currentSort === 'gamma-desc') {{
-            return parseFloat(b.getAttribute('data-gamma') || 0) - parseFloat(a.getAttribute('data-gamma') || 0);
+            return cmpAttr(a, b, 'data-gamma', true);
         }} else if (currentSort === 'wall-desc') {{
-            return parseFloat(b.getAttribute('data-wall') || 0) - parseFloat(a.getAttribute('data-wall') || 0);
+            return cmpAttr(a, b, 'data-wall', true);
         }} else if (currentSort === 'gex-abs-desc') {{
-            return Math.abs(parseFloat(b.getAttribute('data-gexnet') || 0)) - Math.abs(parseFloat(a.getAttribute('data-gexnet') || 0));
+            var gex = Math.abs(parseFloat(b.getAttribute('data-gexnet') || 0)) - Math.abs(parseFloat(a.getAttribute('data-gexnet') || 0));
+            return gex !== 0 ? gex : symbolTie(a, b);
         }} else if (currentSort === 'short-desc') {{
-            return parseFloat(b.getAttribute('data-short') || 0) - parseFloat(a.getAttribute('data-short') || 0);
+            return cmpAttr(a, b, 'data-short', true);
         }} else if (currentSort === 'callfloat-desc') {{
-            return parseFloat(b.getAttribute('data-callfloat') || 0) - parseFloat(a.getAttribute('data-callfloat') || 0);
+            return cmpAttr(a, b, 'data-callfloat', true);
         }} else if (currentSort === 'price-desc') {{
-            return parseFloat(b.getAttribute('data-price') || 0) - parseFloat(a.getAttribute('data-price') || 0);
+            return cmpAttr(a, b, 'data-price', true);
         }} else if (currentSort === 'price-asc') {{
-            return parseFloat(a.getAttribute('data-price') || 0) - parseFloat(b.getAttribute('data-price') || 0);
+            return cmpAttr(a, b, 'data-price', false);
         }} else if (currentSort === 'dist-asc') {{
-            return parseFloat(a.getAttribute('data-dist') || 0) - parseFloat(b.getAttribute('data-dist') || 0);
+            var distA = a.getAttribute('data-dist');
+            var distB = b.getAttribute('data-dist');
+            var numA = distA === null || distA === '' ? Number.POSITIVE_INFINITY : parseFloat(distA);
+            var numB = distB === null || distB === '' ? Number.POSITIVE_INFINITY : parseFloat(distB);
+            return numA !== numB ? numA - numB : symbolTie(a, b);
         }}
-        return 0;
+        return symbolTie(a, b);
     }});
     
     var parent = document.querySelector('.content');
@@ -2912,6 +3388,32 @@ function showAllRows() {{
 function filterChanged() {{
     showAllRows();
 }}
+
+function tradingDay(date) {{
+    var day = date.getUTCDay();
+    return day !== 0 && day !== 6;
+}}
+
+function sessionsBehind(sessionText, now) {{
+    if (!sessionText || sessionText === 'unknown') return 99;
+    var session = new Date(sessionText + 'T21:00:00Z');
+    if (isNaN(session.getTime())) return 99;
+    var cursor = new Date(Date.UTC(session.getUTCFullYear(), session.getUTCMonth(), session.getUTCDate() + 1));
+    var end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    var count = 0;
+    while (cursor <= end) {{
+        if (tradingDay(cursor)) count += 1;
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }}
+    return count;
+}}
+
+(function markStaleBoard() {{
+    var el = document.getElementById('staleWarning');
+    if (!el) return;
+    var behind = sessionsBehind(el.getAttribute('data-session'), new Date());
+    if (behind > 1) el.hidden = false;
+}})();
 
 showAllRows();
 

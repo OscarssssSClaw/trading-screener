@@ -34,6 +34,7 @@ SCAN_COLUMNS = (
     'Perf.3M',
     'Perf.6M',
     'Perf.Y',
+    'SMA9',
     'SMA10',
     'SMA20',
     'SMA50',
@@ -46,6 +47,9 @@ SCAN_COLUMNS = (
     'industry',
     'exchange',
     'market_cap_basic',
+    'earnings_release_next_date',
+    'ATR',
+    'ATRP',
 )
 
 NUMERIC_COLUMNS = (
@@ -57,6 +61,7 @@ NUMERIC_COLUMNS = (
     'Perf.3M',
     'Perf.6M',
     'Perf.Y',
+    'SMA9',
     'SMA10',
     'SMA20',
     'SMA50',
@@ -66,6 +71,9 @@ NUMERIC_COLUMNS = (
     'price_52_week_low',
     'High.All',
     'market_cap_basic',
+    'earnings_release_next_date',
+    'ATR',
+    'ATRP',
 )
 
 
@@ -348,3 +356,42 @@ def scan_near_52w():
         'near': len(near),
         'liquid_near': len(liquid_near),
     }
+
+
+BENCHMARK_TICKERS = {
+    'SPY': 'AMEX:SPY',
+    'QQQ': 'NASDAQ:QQQ',
+}
+BENCHMARK_COLUMNS = ('name', 'close', 'SMA10', 'SMA20', 'Perf.1M', 'Perf.3M', 'Perf.6M', 'ATRP')
+
+
+def scan_benchmarks(*, post=None):
+    """SPY and QQQ closes, short averages, and 1M/3M/6M performance from the same scanner."""
+    payload = {
+        'symbols': {'tickers': list(BENCHMARK_TICKERS.values())},
+        'columns': list(BENCHMARK_COLUMNS),
+    }
+    body = (post or post_scanner)(payload, timeout=60)
+    rows = body.get('data') or []
+    by_ticker = {}
+    for row in rows:
+        ticker = str(row.get('s') or '')
+        values = row.get('d') or []
+        item = {'ticker': ticker}
+        for index, column in enumerate(BENCHMARK_COLUMNS):
+            item[column] = values[index] if index < len(values) else None
+        by_ticker[ticker] = item
+    out = {}
+    for symbol, ticker in BENCHMARK_TICKERS.items():
+        item = by_ticker.get(ticker) or {}
+        out[symbol] = {
+            'ticker': ticker,
+            'close': item.get('close'),
+            'SMA10': item.get('SMA10'),
+            'SMA20': item.get('SMA20'),
+            'Perf.1M': item.get('Perf.1M'),
+            'Perf.3M': item.get('Perf.3M'),
+            'Perf.6M': item.get('Perf.6M'),
+            'ATRP': item.get('ATRP'),
+        }
+    return out

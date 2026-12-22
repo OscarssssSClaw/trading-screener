@@ -5,7 +5,9 @@ on:
     branches:
       - main
   schedule:
-    # Weekdays at 3:00 AM Hong Kong time after US trading days (19:00 UTC Mon-Fri)
+    # Cron is 19:00 UTC Monday-Friday, which is 03:00 Hong Kong time Tuesday-Saturday.
+    # GitHub scheduled runs often start hours after that cron time; recent runs began
+    # around 06:33 HKT Saturday and 09:08 HKT Tuesday rather than at 03:00 HKT.
     - cron: '0 19 * * 1-5'
   workflow_dispatch:  # Allow manual trigger
 
