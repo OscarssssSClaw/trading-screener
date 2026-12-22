@@ -9,7 +9,9 @@ There is no 6-month performance ceiling.
 
 from __future__ import annotations
 
+import datetime
 import math
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -25,6 +27,30 @@ ADV_MIN_DOLLARS = 3_000_000
 MIN_MARKET_CAP = 5_000_000_000
 MIN_LIQUID_UNIVERSE = 200
 MIN_BOARD_SIZE = 10
+EM_DASH = '—'
+EARNINGS_HOLD_DAYS = 28
+EXTENSION_STRETCH_PCT = 40.0
+SMA_NEAR_PCT = 1.5
+TRADABLE_MIN_VOLUME = 1_000
+TRADABLE_MIN_OI = 5_000
+TRADABLE_MAX_SPREAD_PCT = 8.0
+NY_TZ = ZoneInfo('America/New_York')
+
+# Regular NYSE holidays. Session-age checks skip weekends and these dates.
+US_MARKET_HOLIDAYS = {
+    datetime.date(2025, 1, 1), datetime.date(2025, 1, 9), datetime.date(2025, 1, 20),
+    datetime.date(2025, 2, 17), datetime.date(2025, 4, 18), datetime.date(2025, 5, 26),
+    datetime.date(2025, 6, 19), datetime.date(2025, 7, 4), datetime.date(2025, 9, 1),
+    datetime.date(2025, 11, 27), datetime.date(2025, 12, 25),
+    datetime.date(2026, 1, 1), datetime.date(2026, 1, 19), datetime.date(2026, 2, 16),
+    datetime.date(2026, 4, 3), datetime.date(2026, 5, 25), datetime.date(2026, 6, 19),
+    datetime.date(2026, 7, 3), datetime.date(2026, 9, 7), datetime.date(2026, 11, 26),
+    datetime.date(2026, 12, 25),
+    datetime.date(2027, 1, 1), datetime.date(2027, 1, 18), datetime.date(2027, 2, 15),
+    datetime.date(2027, 3, 26), datetime.date(2027, 5, 31), datetime.date(2027, 6, 18),
+    datetime.date(2027, 7, 5), datetime.date(2027, 9, 6), datetime.date(2027, 11, 25),
+    datetime.date(2027, 12, 24),
+}
 
 # VCP is the Minervini trend template plus contraction / volume dry-up.
 # Earnings, EPS, and institutional sponsorship (the rest of SEPA) are out of v1.
@@ -662,10 +688,14 @@ def classify_board(liquid, high52, load_bars):
         board['industry'] = '-'
     board['dist_52w'] = pd.to_numeric(board['dist_52w'], errors='coerce')
     board['dist_high'] = board['dist_52w']
-    for column in ('close', 'Perf.6M', 'ADR', 'volume', 'price_52_week_high', 'High.All', 'dist_52w', 'dist_high'):
+    for column in (
+        'close', 'Perf.6M', 'ADR', 'volume', 'price_52_week_high', 'High.All', 'dist_52w', 'dist_high',
+        'SMA9', 'SMA10', 'SMA20', 'SMA50', 'SMA200', 'Perf.1M', 'Perf.3M', 'ATRP',
+        'earnings_release_next_date',
+    ):
         if column not in board.columns:
-            board[column] = 0.0
-        board[column] = pd.to_numeric(board[column], errors='coerce').fillna(0.0)
+            board[column] = pd.NA
+        board[column] = pd.to_numeric(board[column], errors='coerce')
     if 'RS' not in board.columns:
         board['RS'] = board['rs_rating'] if 'rs_rating' in board.columns else pd.NA
 
@@ -711,11 +741,10 @@ def assert_publishable(*, universe_total, fetched, liquid_count, scored_rs, boar
             f"RS / leadership percentiles scored {scored_rs} names, below {MIN_LIQUID_UNIVERSE}. "
             "Refusing to publish."
         )
-    if board_count is not None and board_count < MIN_BOARD_SIZE:
-        raise ScanError(
-            f"Board has {board_count} names, below {MIN_BOARD_SIZE}. "
-            "Refusing to publish an empty or thin board."
-        )
+    # A selective tape can print fewer than MIN_BOARD_SIZE names after the data checks pass.
+    # Thin boards are published with a visible note. Missing or partial data still fails above.
+    if board_count is not None and board_count < 0:
+        raise ScanError("Board count is invalid. Refusing to publish.")
 
 
 def sector_strength(sectors):
@@ -734,3 +763,392 @@ def clip_text(text, limit=280):
         return cleaned
     cut = cleaned[:limit].rsplit(' ', 1)[0]
     return (cut or cleaned[:limit]).rstrip() + '…'
+
+
+def is_missing(value):
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except Exception:
+        pass
+    if isinstance(value, float) and not math.isfinite(value):
+        return True
+    return False
+
+
+def format_optional_number(value, digits=1, suffix=''):
+    number = num(value)
+    if number is None:
+        return EM_DASH
+    return f'{number:.{digits}f}{suffix}'
+
+
+def thin_market_note(board_count):
+    try:
+        count = int(board_count)
+    except (TypeError, ValueError):
+        return None
+    if count < MIN_BOARD_SIZE:
+        noun = 'name' if count == 1 else 'names'
+        return f'thin market: {count} {noun}'
+    return None
+
+
+def sma_stack_alignment(sma9, sma20, sma50, sma200):
+    values = [num(sma9), num(sma20), num(sma50), num(sma200)]
+    empty = {
+        'state': 'unknown',
+        'sma9_gt_sma20': None,
+        'sma20_gt_sma50': None,
+        'sma50_gt_sma200': None,
+        'passed': None,
+        'label': EM_DASH,
+        'detail': 'SMA9, SMA20, SMA50, or SMA200 is missing',
+    }
+    if any(v is None or v <= 0 for v in values):
+        return empty
+    sma9, sma20, sma50, sma200 = values
+    c1 = sma9 > sma20
+    c2 = sma20 > sma50
+    c3 = sma50 > sma200
+    passed = int(c1) + int(c2) + int(c3)
+    near_9_20 = abs(sma9 - sma20) / sma20 * 100.0 <= SMA_NEAR_PCT
+    if c1 and c2 and c3:
+        state = 'aligned'
+        label = 'SMA stack'
+    elif (not c1) and c2 and c3 and near_9_20:
+        state = 'near'
+        label = 'SMA near'
+    elif passed:
+        state = 'partial'
+        label = f'SMA {passed}/3'
+    else:
+        state = 'none'
+        label = 'SMA 0/3'
+    detail = (
+        f"SMA9 {'>' if c1 else '≤'} SMA20; "
+        f"SMA20 {'>' if c2 else '≤'} SMA50; "
+        f"SMA50 {'>' if c3 else '≤'} SMA200"
+    )
+    return {
+        'state': state,
+        'sma9_gt_sma20': c1,
+        'sma20_gt_sma50': c2,
+        'sma50_gt_sma200': c3,
+        'passed': passed,
+        'label': label,
+        'detail': detail,
+    }
+
+
+def relative_strength_vs_benchmarks(perf_1m, perf_3m, atr_pct, benchmarks):
+    stock_1m = num(perf_1m)
+    stock_3m = num(perf_3m)
+    atr = num(atr_pct)
+    out = {
+        'rs_1m_spy': None,
+        'rs_3m_spy': None,
+        'rs_1m_qqq': None,
+        'rs_3m_qqq': None,
+        'rs_1m_spy_atr': None,
+        'rs_3m_spy_atr': None,
+        'rs_1m_qqq_atr': None,
+        'rs_3m_qqq_atr': None,
+    }
+    benches = benchmarks or {}
+    for symbol, key in (('SPY', 'spy'), ('QQQ', 'qqq')):
+        bench = benches.get(symbol) or {}
+        b1 = num(bench.get('Perf.1M'))
+        b3 = num(bench.get('Perf.3M'))
+        if stock_1m is not None and b1 is not None:
+            out[f'rs_1m_{key}'] = stock_1m - b1
+            if atr is not None and atr > 0:
+                out[f'rs_1m_{key}_atr'] = (stock_1m - b1) / atr
+        if stock_3m is not None and b3 is not None:
+            out[f'rs_3m_{key}'] = stock_3m - b3
+            if atr is not None and atr > 0:
+                out[f'rs_3m_{key}_atr'] = (stock_3m - b3) / atr
+    return out
+
+
+def extension_metrics(close, sma10, sma20, sma50, adr, base_low=None):
+    price = num(close)
+    averages = {'sma10': num(sma10), 'sma20': num(sma20), 'sma50': num(sma50)}
+    adr_pct = num(adr)
+    base = num(base_low)
+    result = {
+        'sma10_adr': None,
+        'sma20_adr': None,
+        'sma50_adr': None,
+        'pct_above_sma10': None,
+        'pct_above_sma20': None,
+        'pct_above_sma50': None,
+        'pct_above_base': None,
+        'extended': None,
+    }
+    if price is None or price <= 0:
+        return result
+    stretch_hits = []
+    known = False
+    for name, level in averages.items():
+        if level is None or level <= 0:
+            continue
+        known = True
+        pct = (price / level - 1.0) * 100.0
+        result[f'pct_above_{name}'] = pct
+        if adr_pct is not None and adr_pct > 0:
+            result[f'{name}_adr'] = pct / adr_pct
+        stretch_hits.append(pct + 1e-9 >= EXTENSION_STRETCH_PCT)
+    if base is not None and base > 0:
+        known = True
+        pct_base = (price / base - 1.0) * 100.0
+        result['pct_above_base'] = pct_base
+        stretch_hits.append(pct_base + 1e-9 >= EXTENSION_STRETCH_PCT)
+    if known:
+        result['extended'] = any(stretch_hits)
+    return result
+
+
+def parse_earnings_date(value):
+    if is_missing(value) or value == '':
+        return None
+    if isinstance(value, datetime.datetime):
+        stamp = value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
+        return stamp.astimezone(NY_TZ).date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in ('nan', 'none', '-', 'nat'):
+            return None
+        try:
+            if text.isdigit():
+                value = int(text)
+            else:
+                parsed = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                return parsed.astimezone(NY_TZ).date()
+        except Exception:
+            return None
+    number = num(value)
+    if number is None or number <= 0:
+        return None
+    # TradingView timestamps are seconds; millisecond values are also accepted.
+    if number > 10_000_000_000:
+        number = number / 1000.0
+    try:
+        stamp = datetime.datetime.fromtimestamp(number, datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return stamp.astimezone(NY_TZ).date()
+
+
+def earnings_context(value, as_of):
+    as_of_date = parse_earnings_date(as_of) or (as_of if isinstance(as_of, datetime.date) else None)
+    earnings_date = parse_earnings_date(value)
+    unknown = {
+        'status': 'unknown',
+        'date': None,
+        'days': None,
+        'in_hold_window': False,
+        'label': 'earnings unknown',
+    }
+    if earnings_date is None or as_of_date is None:
+        return unknown
+    days = (earnings_date - as_of_date).days
+    if days < 0:
+        return unknown
+    if days == 0:
+        label = 'earnings today'
+    elif days == 1:
+        label = 'earnings in 1 day'
+    else:
+        label = f'earnings in {days} days'
+    in_window = days <= EARNINGS_HOLD_DAYS
+    return {
+        'status': 'soon' if in_window else 'scheduled',
+        'date': earnings_date.isoformat(),
+        'days': days,
+        'in_hold_window': in_window,
+        'label': label,
+    }
+
+
+def tradability_from_chain(stats):
+    unknown = {
+        'status': 'unknown',
+        'total_volume': None,
+        'total_oi': None,
+        'atm_spread_pct': None,
+        'label': 'options unknown',
+    }
+    if not stats:
+        return unknown
+    volume = num(stats.get('total_volume'))
+    oi = num(stats.get('total_oi'))
+    spread = num(stats.get('atm_spread_pct'))
+    if volume is None and oi is None and spread is None:
+        return unknown
+    vol_text = f'{int(volume):,} vol' if volume is not None else f'{EM_DASH} vol'
+    oi_text = f'{int(oi):,} OI' if oi is not None else f'{EM_DASH} OI'
+    spread_text = f'{spread:.1f}% ATM' if spread is not None else f'{EM_DASH} ATM'
+    tradable = (
+        volume is not None and volume >= TRADABLE_MIN_VOLUME
+        and oi is not None and oi >= TRADABLE_MIN_OI
+        and spread is not None and spread <= TRADABLE_MAX_SPREAD_PCT
+    )
+    status = 'tradable' if tradable else 'thin'
+    return {
+        'status': status,
+        'total_volume': volume,
+        'total_oi': oi,
+        'atm_spread_pct': spread,
+        'label': f'{vol_text} / {oi_text} / {spread_text}',
+    }
+
+
+def realized_vol_pct(closes, lookback=20):
+    values = [num(v) for v in (closes or [])]
+    values = [v for v in values if v is not None and v > 0]
+    if len(values) < lookback + 1:
+        return None
+    window = values[-(lookback + 1):]
+    rets = []
+    for prev, cur in zip(window, window[1:]):
+        if prev <= 0 or cur <= 0:
+            return None
+        rets.append(math.log(cur / prev))
+    if len(rets) < lookback:
+        return None
+    mean = sum(rets) / len(rets)
+    var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+    if var < 0:
+        return None
+    return math.sqrt(var) * math.sqrt(252.0) * 100.0
+
+
+def is_us_trading_day(day):
+    return day.weekday() < 5 and day not in US_MARKET_HOLIDAYS
+
+
+def last_completed_us_session(now=None):
+    stamp = now or datetime.datetime.now(datetime.timezone.utc)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    local = stamp.astimezone(NY_TZ)
+    day = local.date()
+    if is_us_trading_day(day) and local.time() >= datetime.time(16, 0):
+        return day
+    day = day - datetime.timedelta(days=1)
+    while not is_us_trading_day(day):
+        day -= datetime.timedelta(days=1)
+    return day
+
+
+def sessions_between(start, end):
+    if start is None or end is None or end <= start:
+        return 0
+    count = 0
+    day = start + datetime.timedelta(days=1)
+    while day <= end:
+        if is_us_trading_day(day):
+            count += 1
+        day += datetime.timedelta(days=1)
+    return count
+
+
+def board_session_status(session_date, now=None):
+    expected = last_completed_us_session(now)
+    parsed = parse_earnings_date(session_date) if not isinstance(session_date, datetime.date) else session_date
+    if isinstance(session_date, datetime.datetime):
+        parsed = session_date.date()
+    if parsed is None:
+        return {
+            'session_date': None,
+            'expected_session': expected.isoformat(),
+            'sessions_behind': None,
+            'stale': True,
+            'label': 'session unknown',
+        }
+    behind = sessions_between(parsed, expected)
+    stale = behind > 1
+    return {
+        'session_date': parsed.isoformat(),
+        'expected_session': expected.isoformat(),
+        'sessions_behind': behind,
+        'stale': stale,
+        'label': f'session close {parsed.isoformat()}',
+    }
+
+
+def regime_snapshot(symbol, close, sma10, sma20, as_of=None):
+    price = num(close)
+    ma10 = num(sma10)
+    ma20 = num(sma20)
+    below_both = (
+        price is not None and ma10 is not None and ma20 is not None
+        and price < ma10 and price < ma20
+    )
+    return {
+        'symbol': symbol,
+        'close': price,
+        'sma10': ma10,
+        'sma20': ma20,
+        'as_of': as_of,
+        'below_both': below_both if None not in (price, ma10, ma20) else None,
+        'above_sma10': None if price is None or ma10 is None else price >= ma10,
+        'above_sma20': None if price is None or ma20 is None else price >= ma20,
+    }
+
+
+def annotate_board_metrics(board, benchmarks=None, as_of=None, bars_by_ticker=None):
+    if board is None or board.empty:
+        return board
+    out = board.copy()
+    bars_by_ticker = bars_by_ticker or {}
+    stack_states = []
+    stack_passed = []
+    stack_labels = []
+    earn_labels = []
+    earn_days = []
+    earn_flags = []
+    ext_flags = []
+    rs_rows = []
+    for _, row in out.iterrows():
+        stack = sma_stack_alignment(row.get('SMA9'), row.get('SMA20'), row.get('SMA50'), row.get('SMA200'))
+        stack_states.append(stack['state'])
+        stack_passed.append(stack['passed'] if stack['passed'] is not None else pd.NA)
+        stack_labels.append(stack['label'])
+        earn = earnings_context(row.get('earnings_release_next_date'), as_of=as_of)
+        earn_labels.append(earn['label'])
+        earn_days.append(earn['days'] if earn['days'] is not None else pd.NA)
+        earn_flags.append(bool(earn['in_hold_window']))
+        ticker = str(row.get('ticker'))
+        bars = bars_by_ticker.get(ticker) or []
+        base_low = None
+        if bars:
+            lows = [num(bar.get('low')) for bar in bars[-20:]]
+            lows = [v for v in lows if v is not None]
+            if lows:
+                base_low = min(lows)
+        ext = extension_metrics(
+            row.get('close'), row.get('SMA10'), row.get('SMA20'), row.get('SMA50'), row.get('ADR'), base_low
+        )
+        ext_flags.append(ext['extended'])
+        rs_rows.append(
+            relative_strength_vs_benchmarks(row.get('Perf.1M'), row.get('Perf.3M'), row.get('ATRP') or row.get('ADR'), benchmarks)
+        )
+    out['sma_stack_state'] = stack_states
+    out['sma_stack_passed'] = stack_passed
+    out['sma_stack_label'] = stack_labels
+    out['earnings_label'] = earn_labels
+    out['earnings_days'] = earn_days
+    out['earnings_soon'] = earn_flags
+    out['extended'] = ext_flags
+    rs_frame = pd.DataFrame(rs_rows, index=out.index)
+    for column in rs_frame.columns:
+        out[column] = rs_frame[column]
+    return out

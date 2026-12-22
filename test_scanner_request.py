@@ -30,6 +30,8 @@ class ScannerPayloadTests(unittest.TestCase):
         self.assertEqual(payload['symbols'], {})
         self.assertEqual(payload['options'], {'lang': 'en'})
         self.assertEqual(payload['columns'], list(SCAN_COLUMNS))
+        self.assertIn('SMA9', SCAN_COLUMNS)
+        self.assertIn('earnings_release_next_date', SCAN_COLUMNS)
         self.assertEqual(payload['range'], [0, 1000])
         self.assertEqual(
             payload['sort'],

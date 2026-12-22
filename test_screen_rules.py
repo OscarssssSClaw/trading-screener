@@ -346,8 +346,46 @@ class BoardTests(unittest.TestCase):
         assert_publishable(universe_total=3000, fetched=3000, liquid_count=800, scored_rs=800, board_count=40)
         with self.assertRaises(ScanError):
             assert_publishable(universe_total=3000, fetched=1000, liquid_count=800, scored_rs=800, board_count=40)
+        # A selective market can print fewer than 10 names after the universe checks pass.
+        assert_publishable(universe_total=3000, fetched=3000, liquid_count=800, scored_rs=800, board_count=3)
+        assert_publishable(universe_total=3000, fetched=3000, liquid_count=800, scored_rs=800, board_count=0)
         with self.assertRaises(ScanError):
-            assert_publishable(universe_total=3000, fetched=3000, liquid_count=800, scored_rs=800, board_count=3)
+            assert_publishable(universe_total=3000, fetched=3000, liquid_count=50, scored_rs=800, board_count=3)
+
+    def test_classify_keeps_missing_close_dist_and_adr_unknown(self):
+        row = quote(
+            ticker='NYSE:HIGH',
+            dist_52w=0.05,
+            ql_pct=10,
+            rs_pct=10,
+            close=None,
+            ADR=None,
+            **{'Perf.1M': 1, 'Perf.3M': 1, 'Perf.6M': 1},
+        )
+        # Keep the 52-week gate on a known distance, then drop Dist after the row is on the board path.
+        liquid = pd.DataFrame([row])
+        high = pd.DataFrame([quote(ticker='NYSE:HIGH', dist_52w=0.05, liquid=True, close=None, ADR=None)])
+        board, _stats = classify_board(liquid, high, lambda ticker: None)
+        self.assertFalse(board.empty)
+        close = board.iloc[0]['close']
+        dist = board.iloc[0]['dist_52w']
+        adr = board.iloc[0]['ADR']
+        self.assertTrue(pd.isna(close) or close is None)
+        self.assertNotEqual(close, 0.0)
+        self.assertFalse(pd.isna(dist))
+        self.assertNotEqual(float(dist), 0.0)
+        self.assertTrue(pd.isna(adr) or adr is None)
+        self.assertNotEqual(adr, 0.0)
+
+        missing_dist = quote(ticker='NYSE:NODIST', dist_52w=None, close=80.0, ADR=5.0, ql_pct=10, rs_pct=10)
+        board2, _stats = classify_board(
+            pd.DataFrame([missing_dist]),
+            pd.DataFrame([quote(ticker='NYSE:HIGH', dist_52w=0.05, liquid=True)]),
+            lambda ticker: None,
+        )
+        high_row = board2.loc[board2['ticker'] == 'NYSE:HIGH'].iloc[0]
+        self.assertAlmostEqual(float(high_row['dist_52w']), 0.05)
+        self.assertNotEqual(float(high_row['dist_52w']), 0.0)
 
     def test_sector_strength_orders_by_count(self):
         counts = sector_strength(['Technology', 'Energy', 'Technology', '', None, '-', 'Energy', 'Technology'])
