@@ -9,6 +9,22 @@ from screen_rules import MIN_MARKET_CAP, MIN_PRICE
 ROOT = Path(__file__).resolve().parent
 
 
+class AlignmentLabelTests(unittest.TestCase):
+    def test_board_labels_the_optional_filter_as_ema_not_sma(self):
+        text = (ROOT / 'generate_html.py').read_text()
+        self.assertIn('ema_stack_alignment', text)
+        self.assertIn('EMA stack: all', text)
+        self.assertIn('EMA stack aligned', text)
+        self.assertIn('EMA aligned or near', text)
+        self.assertIn('EMA9', text)
+        self.assertIn('EMA21', text)
+        self.assertIn('EMA50', text)
+        self.assertNotIn('SMA stack: all', text)
+        self.assertNotIn('sma_stack_alignment', text)
+        self.assertIn('id="smaFilter"', text)
+        self.assertIn('data-sma=', text)
+
+
 class DeletedPackageTests(unittest.TestCase):
     def test_requirements_do_not_pin_tradingview_screener(self):
         text = (ROOT / 'requirements.txt').read_text()
@@ -31,6 +47,9 @@ class ScannerPayloadTests(unittest.TestCase):
         self.assertEqual(payload['options'], {'lang': 'en'})
         self.assertEqual(payload['columns'], list(SCAN_COLUMNS))
         self.assertIn('SMA9', SCAN_COLUMNS)
+        self.assertIn('EMA9', SCAN_COLUMNS)
+        self.assertIn('EMA21', SCAN_COLUMNS)
+        self.assertIn('EMA50', SCAN_COLUMNS)
         self.assertIn('earnings_release_next_date', SCAN_COLUMNS)
         self.assertEqual(payload['range'], [0, 1000])
         self.assertEqual(
