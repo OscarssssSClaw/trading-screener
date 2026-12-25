@@ -44,6 +44,8 @@ from screen_rules import (
     classify_board,
     clip_text,
     earnings_context,
+    ema_from_closes,
+    ema_stack_alignment,
     extension_metrics,
     format_optional_number,
     is_missing,
@@ -52,7 +54,6 @@ from screen_rules import (
     regime_snapshot,
     relative_strength_vs_benchmarks,
     sector_strength,
-    sma_stack_alignment,
     thin_market_note,
     tradability_from_chain,
 )
@@ -1154,21 +1155,35 @@ print(f"Fetching price history for names not already loaded ({len(price_data)} c
 for i, ticker in enumerate(all_stocks['ticker'].tolist()):
     row = all_stocks.loc[all_stocks['ticker'] == ticker]
     needs_sma200 = True
+    needs_ema = True
     if not row.empty:
         needs_sma200 = optional_float(row.iloc[0].get('SMA200')) is None or optional_float(row.iloc[0].get('SMA9')) is None
-    if ticker in price_data and not needs_sma200:
+        needs_ema = any(
+            optional_float(row.iloc[0].get(column) if column in row.columns else None) is None
+            for column in ('EMA9', 'EMA21', 'EMA50')
+        )
+    needs_history = needs_sma200 or needs_ema
+    if ticker in price_data and not needs_history:
         continue
     # 52-week-only names used to get ~90 days, which cannot support SMA200.
-    prices, adr = get_price_and_adr(ticker, period='2y' if needs_sma200 or ticker not in price_data else None, days=90)
+    prices, adr = get_price_and_adr(ticker, period='2y' if needs_history or ticker not in price_data else None, days=90)
     if prices:
         full_bars[ticker] = prices
         price_data[ticker] = prices[-90:]
-        if needs_sma200 and not row.empty:
+        if needs_history and not row.empty:
             closes = [bar.get('close') for bar in prices]
             idx = all_stocks.index[all_stocks['ticker'] == ticker]
-            for window, column in ((9, 'SMA9'), (10, 'SMA10'), (20, 'SMA20'), (50, 'SMA50'), (200, 'SMA200')):
-                if optional_float(all_stocks.loc[idx, column].iloc[0] if column in all_stocks.columns else None) is None and len(closes) >= window:
-                    all_stocks.loc[idx, column] = sum(closes[-window:]) / float(window)
+            if needs_sma200:
+                for window, column in ((9, 'SMA9'), (10, 'SMA10'), (20, 'SMA20'), (50, 'SMA50'), (200, 'SMA200')):
+                    if optional_float(all_stocks.loc[idx, column].iloc[0] if column in all_stocks.columns else None) is None and len(closes) >= window:
+                        all_stocks.loc[idx, column] = sum(closes[-window:]) / float(window)
+            if needs_ema:
+                for span, column in ((9, 'EMA9'), (21, 'EMA21'), (50, 'EMA50')):
+                    current = optional_float(all_stocks.loc[idx, column].iloc[0] if column in all_stocks.columns else None)
+                    if current is None:
+                        filled = ema_from_closes(closes, span)
+                        if filled is not None:
+                            all_stocks.loc[idx, column] = filled
     if adr and adr > 0:
         adr_data[ticker] = adr
     if (i + 1) % 20 == 0:
@@ -1415,8 +1430,8 @@ def make_row(row, price_data, anim_delay=0):
         f"Close {close_text} is within {NEAR_52W_MAX_DIST:.1f}% of TradingView's 52-week high {high_text}. All-time high is not the gate.",
         quote=True,
     )
-    stack = sma_stack_alignment(row.get('SMA9'), row.get('SMA20'), row.get('SMA50'), row.get('SMA200'))
-    stack_title = html.escape(stack['detail'] + '. Not a setup gate; flag pullbacks can dip SMA9 through SMA20.', quote=True)
+    stack = ema_stack_alignment(row.get('EMA9'), row.get('EMA21'), row.get('EMA50'))
+    stack_title = html.escape(stack['detail'] + '. Not a setup gate; flag pullbacks can dip EMA9 through EMA21.', quote=True)
     earn = earnings_context(row.get('earnings_release_next_date'), as_of=session_date)
     earn_title = html.escape(
         (
@@ -2852,9 +2867,9 @@ body.mode-squeeze .squeeze-reason{{display:inline-block}}
         <option value="High52">52W High ({high52_count})</option>
     </select>
     <select class="filter-select" id="smaFilter" onchange="filterChanged()">
-        <option value="all">SMA stack: all</option>
-        <option value="aligned">SMA stack aligned</option>
-        <option value="near">SMA aligned or near</option>
+        <option value="all">EMA stack: all</option>
+        <option value="aligned">EMA stack aligned</option>
+        <option value="near">EMA aligned or near</option>
     </select>
     <select class="filter-select" id="sortFilter" onchange="sortChanged()">
         <option value="rs-desc" selected>RS ↓ (High to Low)</option>
@@ -2925,7 +2940,7 @@ body.mode-squeeze .squeeze-reason{{display:inline-block}}
             <h3>52W distance and RS</h3>
             <p>Distance to the 52-week high is still the near-high gate. It is kept on the row for the 52W sort and is not drawn as a metric. All-time high is not a gate for VCP, Qullamaggie, or High Tight Flag.<br>
             RS is the 1–99 percentile proxy above. SPY's 6-month change in the header is market context, not the RS calculation. Hover RS for 1-month and 3-month excess return versus SPY and QQQ, ATR-adjusted when ATR% is present.<br>
-            SMA stack is SMA9 &gt; SMA20 &gt; SMA50 &gt; SMA200. It is a badge and an optional filter, not a setup gate, because VCP and Qullamaggie flags often dip SMA9 through SMA20. Near means SMA20 &gt; SMA50 &gt; SMA200 and SMA9 is within 1.5% of SMA20.<br>
+            EMA stack is EMA9 &gt; EMA21 &gt; EMA50. It is a badge and an optional filter, not a setup gate, because pullbacks can dip EMA9 through EMA21. Near means EMA21 &gt; EMA50 and EMA9 is within 1.5% of EMA21.<br>
             Next earnings uses TradingView `earnings_release_next_date`. Missing dates show as unknown. Earnings inside 28 days are flagged for a typical 2–4 week options hold.<br>
             Options tradability uses the gamma chain: total volume, open interest, and ATM bid/ask spread. Missing chain data shows as unknown.</p>
         </div>
@@ -2941,7 +2956,7 @@ body.mode-squeeze .squeeze-reason{{display:inline-block}}
         </div>
         <div class="modal-section">
             <h3>Field limits</h3>
-            <p>ADV$ is last close times TradingView `average_volume_30d_calc`, not a true average of daily dollar volume. Market cap is TradingView `market_cap_basic`; a missing or non-numeric value fails closed and is excluded from the liquid universe and from VCP, Qullamaggie, High Tight Flag, and the 52-week high list. SMA levels come from TradingView. SMA200 slope, the VCP contraction, the Qullamaggie pause, and the flag geometry use yfinance daily bars; a name with no usable history does not get that badge. TradingView has no 9-month performance field, so the RS proxy uses 12-month for the oldest weight. A loose 1M/3M/6M floor only limits which High Tight Flag names get a history download. It has no upper bound.</p>
+            <p>ADV$ is last close times TradingView `average_volume_30d_calc`, not a true average of daily dollar volume. Market cap is TradingView `market_cap_basic`; a missing or non-numeric value fails closed and is excluded from the liquid universe and from VCP, Qullamaggie, High Tight Flag, and the 52-week high list. SMA levels and EMA9/EMA21/EMA50 come from TradingView. If an EMA is missing, it is computed from yfinance daily closes as an exponential average, not copied from the SMA. A missing EMA stays unknown. SMA200 slope, the VCP contraction, the Qullamaggie pause, and the flag geometry use yfinance daily bars; a name with no usable history does not get that badge. TradingView has no 9-month performance field, so the RS proxy uses 12-month for the oldest weight. A loose 1M/3M/6M floor only limits which High Tight Flag names get a history download. It has no upper bound.</p>
         </div>
         <div class="modal-section">
             <h3>GS (Gamma Squeeze Candidate)</h3>

@@ -30,7 +30,7 @@ MIN_BOARD_SIZE = 10
 EM_DASH = '—'
 EARNINGS_HOLD_DAYS = 28
 EXTENSION_STRETCH_PCT = 40.0
-SMA_NEAR_PCT = 1.5
+EMA_NEAR_PCT = 1.5
 TRADABLE_MIN_VOLUME = 1_000
 TRADABLE_MIN_OI = 5_000
 TRADABLE_MAX_SPREAD_PCT = 8.0
@@ -690,7 +690,8 @@ def classify_board(liquid, high52, load_bars):
     board['dist_high'] = board['dist_52w']
     for column in (
         'close', 'Perf.6M', 'ADR', 'volume', 'price_52_week_high', 'High.All', 'dist_52w', 'dist_high',
-        'SMA9', 'SMA10', 'SMA20', 'SMA50', 'SMA200', 'Perf.1M', 'Perf.3M', 'ATRP',
+        'SMA9', 'SMA10', 'SMA20', 'SMA50', 'SMA200', 'EMA9', 'EMA21', 'EMA50',
+        'Perf.1M', 'Perf.3M', 'ATRP',
         'earnings_release_next_date',
     ):
         if column not in board.columns:
@@ -796,47 +797,61 @@ def thin_market_note(board_count):
     return None
 
 
-def sma_stack_alignment(sma9, sma20, sma50, sma200):
-    values = [num(sma9), num(sma20), num(sma50), num(sma200)]
+def ema_from_closes(closes, span):
+    """Last EMA of `closes`. Seeded with the SMA of the first `span` closes."""
+    try:
+        span = int(span)
+    except (TypeError, ValueError):
+        return None
+    if span <= 0:
+        return None
+    values = [num(v) for v in (closes or [])]
+    if len(values) < span or any(v is None or v <= 0 for v in values):
+        return None
+    ema = sum(values[:span]) / float(span)
+    multiplier = 2.0 / (span + 1.0)
+    for price in values[span:]:
+        ema = price * multiplier + ema * (1.0 - multiplier)
+    return ema
+
+
+def ema_stack_alignment(ema9, ema21, ema50):
+    values = [num(ema9), num(ema21), num(ema50)]
     empty = {
         'state': 'unknown',
-        'sma9_gt_sma20': None,
-        'sma20_gt_sma50': None,
-        'sma50_gt_sma200': None,
+        'ema9_gt_ema21': None,
+        'ema21_gt_ema50': None,
         'passed': None,
         'label': EM_DASH,
-        'detail': 'SMA9, SMA20, SMA50, or SMA200 is missing',
+        'detail': 'EMA9, EMA21, or EMA50 is missing',
     }
     if any(v is None or v <= 0 for v in values):
         return empty
-    sma9, sma20, sma50, sma200 = values
-    c1 = sma9 > sma20
-    c2 = sma20 > sma50
-    c3 = sma50 > sma200
-    passed = int(c1) + int(c2) + int(c3)
-    near_9_20 = abs(sma9 - sma20) / sma20 * 100.0 <= SMA_NEAR_PCT
-    if c1 and c2 and c3:
+    ema9, ema21, ema50 = values
+    c1 = ema9 > ema21
+    c2 = ema21 > ema50
+    passed = int(c1) + int(c2)
+    near_9_21 = abs(ema9 - ema21) / ema21 * 100.0 <= EMA_NEAR_PCT
+    if c1 and c2:
         state = 'aligned'
-        label = 'SMA stack'
-    elif (not c1) and c2 and c3 and near_9_20:
+        label = 'EMA stack'
+    elif (not c1) and c2 and near_9_21:
         state = 'near'
-        label = 'SMA near'
+        label = 'EMA near'
     elif passed:
         state = 'partial'
-        label = f'SMA {passed}/3'
+        label = f'EMA {passed}/2'
     else:
         state = 'none'
-        label = 'SMA 0/3'
+        label = 'EMA 0/2'
     detail = (
-        f"SMA9 {'>' if c1 else '≤'} SMA20; "
-        f"SMA20 {'>' if c2 else '≤'} SMA50; "
-        f"SMA50 {'>' if c3 else '≤'} SMA200"
+        f"EMA9 {'>' if c1 else '≤'} EMA21; "
+        f"EMA21 {'>' if c2 else '≤'} EMA50"
     )
     return {
         'state': state,
-        'sma9_gt_sma20': c1,
-        'sma20_gt_sma50': c2,
-        'sma50_gt_sma200': c3,
+        'ema9_gt_ema21': c1,
+        'ema21_gt_ema50': c2,
         'passed': passed,
         'label': label,
         'detail': detail,
@@ -1118,7 +1133,7 @@ def annotate_board_metrics(board, benchmarks=None, as_of=None, bars_by_ticker=No
     ext_flags = []
     rs_rows = []
     for _, row in out.iterrows():
-        stack = sma_stack_alignment(row.get('SMA9'), row.get('SMA20'), row.get('SMA50'), row.get('SMA200'))
+        stack = ema_stack_alignment(row.get('EMA9'), row.get('EMA21'), row.get('EMA50'))
         stack_states.append(stack['state'])
         stack_passed.append(stack['passed'] if stack['passed'] is not None else pd.NA)
         stack_labels.append(stack['label'])
@@ -1141,9 +1156,9 @@ def annotate_board_metrics(board, benchmarks=None, as_of=None, bars_by_ticker=No
         rs_rows.append(
             relative_strength_vs_benchmarks(row.get('Perf.1M'), row.get('Perf.3M'), row.get('ATRP') or row.get('ADR'), benchmarks)
         )
-    out['sma_stack_state'] = stack_states
-    out['sma_stack_passed'] = stack_passed
-    out['sma_stack_label'] = stack_labels
+    out['ema_stack_state'] = stack_states
+    out['ema_stack_passed'] = stack_passed
+    out['ema_stack_label'] = stack_labels
     out['earnings_label'] = earn_labels
     out['earnings_days'] = earn_days
     out['earnings_soon'] = earn_flags

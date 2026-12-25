@@ -178,6 +178,10 @@ class LiquidityTests(unittest.TestCase):
         self.assertAlmostEqual(pricey['adv_dollar'], 4_000_000)
         self.assertFalse(bool(small['liquid']))
         self.assertFalse(bool(missing['liquid']))
+        self.assertTrue(pd.isna(pricey['EMA9']))
+        self.assertTrue(pd.isna(pricey['EMA21']))
+        self.assertTrue(pd.isna(pricey['EMA50']))
+        self.assertNotEqual(pricey['EMA9'], 0)
 
     def test_strategy_gates_reject_sub_five_billion(self):
         small = quote(ticker='NASDAQ:KOD', market_cap_basic=1_200_000_000, liquid=True)

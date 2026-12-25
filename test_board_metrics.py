@@ -9,11 +9,12 @@ from screen_rules import (
     annotate_board_metrics,
     board_session_status,
     earnings_context,
+    ema_from_closes,
+    ema_stack_alignment,
     extension_metrics,
     format_optional_number,
     realized_vol_pct,
     relative_strength_vs_benchmarks,
-    sma_stack_alignment,
     thin_market_note,
     tradability_from_chain,
 )
@@ -27,30 +28,33 @@ class MissingValueTests(unittest.TestCase):
         self.assertEqual(format_optional_number(8.46, digits=1), '8.5')
 
 
-class SmaStackTests(unittest.TestCase):
-    def test_full_stack_requires_all_three_comparisons(self):
-        aligned = sma_stack_alignment(110, 105, 100, 90)
+class EmaStackTests(unittest.TestCase):
+    def test_full_stack_requires_ema9_above_ema21_above_ema50(self):
+        aligned = ema_stack_alignment(110, 105, 100)
         self.assertEqual(aligned['state'], 'aligned')
-        self.assertTrue(aligned['sma9_gt_sma20'])
-        self.assertTrue(aligned['sma20_gt_sma50'])
-        self.assertTrue(aligned['sma50_gt_sma200'])
-        self.assertEqual(aligned['passed'], 3)
+        self.assertTrue(aligned['ema9_gt_ema21'])
+        self.assertTrue(aligned['ema21_gt_ema50'])
+        self.assertEqual(aligned['passed'], 2)
+        self.assertEqual(aligned['label'], 'EMA stack')
+        self.assertIn('EMA9', aligned['detail'])
+        self.assertNotIn('SMA', aligned['detail'])
 
-    def test_flag_pullback_can_be_near_when_sma9_dips_through_sma20(self):
-        near = sma_stack_alignment(99.4, 100.0, 95.0, 80.0)
+    def test_flag_pullback_can_be_near_when_ema9_dips_through_ema21(self):
+        near = ema_stack_alignment(99.4, 100.0, 95.0)
         self.assertEqual(near['state'], 'near')
-        self.assertFalse(near['sma9_gt_sma20'])
-        self.assertTrue(near['sma20_gt_sma50'])
-        self.assertTrue(near['sma50_gt_sma200'])
-        self.assertEqual(near['passed'], 2)
+        self.assertFalse(near['ema9_gt_ema21'])
+        self.assertTrue(near['ema21_gt_ema50'])
+        self.assertEqual(near['passed'], 1)
+        self.assertEqual(near['label'], 'EMA near')
+        far = ema_stack_alignment(90.0, 100.0, 95.0)
+        self.assertEqual(far['state'], 'partial')
+        self.assertEqual(far['label'], 'EMA 1/2')
 
-    def test_missing_sma_is_unknown_not_failed_zero(self):
-        missing = sma_stack_alignment(None, 100, 90, 80)
+    def test_sma_stack_values_are_not_used_as_ema_alignment(self):
+        # Old SMA stack SMA9 > SMA20 > SMA50 > SMA200 would be aligned.
+        # EMA alignment must ignore those SMA fields when EMA values are absent.
+        missing = ema_stack_alignment(None, None, None)
         self.assertEqual(missing['state'], 'unknown')
-        self.assertIsNone(missing['sma9_gt_sma20'])
-        self.assertEqual(missing['label'], EM_DASH)
-
-    def test_annotate_uses_tradingview_sma_fields_without_daily_bars(self):
         frame = pd.DataFrame([{
             'ticker': 'NYSE:HIGH',
             'close': 50.0,
@@ -65,8 +69,50 @@ class SmaStackTests(unittest.TestCase):
             'earnings_release_next_date': None,
         }])
         out = annotate_board_metrics(frame, benchmarks={}, as_of=datetime.date(2026, 12, 21))
-        self.assertEqual(out.iloc[0]['sma_stack_state'], 'aligned')
-        self.assertEqual(int(out.iloc[0]['sma_stack_passed']), 3)
+        self.assertEqual(out.iloc[0]['ema_stack_state'], 'unknown')
+        self.assertTrue(pd.isna(out.iloc[0]['ema_stack_passed']))
+
+    def test_missing_ema_is_unknown_not_failed_zero(self):
+        missing = ema_stack_alignment(None, 100, 90)
+        self.assertEqual(missing['state'], 'unknown')
+        self.assertIsNone(missing['ema9_gt_ema21'])
+        self.assertIsNone(missing['passed'])
+        self.assertEqual(missing['label'], EM_DASH)
+        zeroed = ema_stack_alignment(0, 100, 90)
+        self.assertEqual(zeroed['state'], 'unknown')
+        self.assertIsNone(zeroed['passed'])
+
+    def test_annotate_uses_tradingview_ema_fields_without_daily_bars(self):
+        frame = pd.DataFrame([{
+            'ticker': 'NYSE:HIGH',
+            'close': 50.0,
+            'EMA9': 49.0,
+            'EMA21': 47.0,
+            'EMA50': 44.0,
+            'SMA9': 40.0,
+            'SMA20': 47.0,
+            'SMA50': 48.0,
+            'SMA200': 49.0,
+            'SMA10': 48.5,
+            'ADR': 4.0,
+            'Perf.1M': 12.0,
+            'Perf.3M': 20.0,
+            'earnings_release_next_date': None,
+        }])
+        out = annotate_board_metrics(frame, benchmarks={}, as_of=datetime.date(2026, 12, 21))
+        self.assertEqual(out.iloc[0]['ema_stack_state'], 'aligned')
+        self.assertEqual(int(out.iloc[0]['ema_stack_passed']), 2)
+        self.assertEqual(out.iloc[0]['ema_stack_label'], 'EMA stack')
+
+    def test_ema_from_closes_is_exponential_not_simple(self):
+        closes = [10.0] * 9 + [20.0]
+        simple = sum(closes[-9:]) / 9.0
+        exponential = ema_from_closes(closes, 9)
+        self.assertIsNotNone(exponential)
+        self.assertAlmostEqual(exponential, 12.0)
+        self.assertNotAlmostEqual(exponential, simple)
+        self.assertIsNone(ema_from_closes(closes[:5], 9))
+        self.assertIsNone(ema_from_closes([10.0, None, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0], 9))
 
 
 class RelativeStrengthAndExtensionTests(unittest.TestCase):
