@@ -17,16 +17,16 @@
       "pct_otm": -59.8,
       "premium": 13945230.0,
       "score": 77,
-      "seen_date": "2026-12-25",
+      "seen_date": "2026-12-26",
       "strike": 180.0,
       "symbol": "V",
       "tags": "CALL, 15-30DTE, ITM, Vol/OI>=5, Prem>$1M, Near high, Above MA",
       "ticker": "NYSE:V",
       "type": "CALL",
-      "updated_at": "2026-12-25 22:23 HK",
+      "updated_at": "2026-12-26 07:15 HK",
       "vol_oi": 5.22,
       "volume": 522
     }
   },
-  "updated_at": "2026-12-25 22:23 HK"
+  "updated_at": "2026-12-26 07:15 HK"
 }
