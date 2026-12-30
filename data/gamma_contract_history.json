@@ -1,32 +1,32 @@
 {
   "contracts": {
-    "V|2027-01-15 $180C": {
-      "ask": 268.75,
-      "bid": 265.55,
-      "call_share_equiv": 52200,
-      "contract": "2027-01-15 $180C",
-      "contract_call_volume": 522,
-      "expiry": "2027-01-15",
-      "first_seen_at": "2026-12-25 07:19 HK",
-      "first_seen_date": "2026-12-25",
-      "iv": 192.1,
-      "last": 261.78,
-      "last_trade_time": "2026-12-24 02:47 HK",
-      "mid": 267.15,
-      "openInterest": 100,
-      "pct_otm": -59.8,
-      "premium": 13945230.0,
-      "score": 77,
-      "seen_date": "2026-12-26",
-      "strike": 180.0,
-      "symbol": "V",
-      "tags": "CALL, 15-30DTE, ITM, Vol/OI>=5, Prem>$1M, Near high, Above MA",
-      "ticker": "NYSE:V",
+    "CRWD|2026-12-31 $267.5C": {
+      "ask": 2.61,
+      "bid": 2.32,
+      "call_share_equiv": 143100,
+      "contract": "2026-12-31 $267.5C",
+      "contract_call_volume": 1431,
+      "expiry": "2026-12-31",
+      "first_seen_at": "2026-12-30 08:01 HK",
+      "first_seen_date": "2026-12-30",
+      "iv": 54.9,
+      "last": 2.4,
+      "last_trade_time": "2026-12-30 04:58 HK",
+      "mid": 2.46,
+      "openInterest": 175,
+      "pct_otm": 1.7,
+      "premium": 352742.0,
+      "score": 87,
+      "seen_date": "2026-12-30",
+      "strike": 267.5,
+      "symbol": "CRWD",
+      "tags": "CALL, 0-7DTE, near/OTM, Vol/OI>=5, Prem>$250K, Above MA",
+      "ticker": "NASDAQ:CRWD",
       "type": "CALL",
-      "updated_at": "2026-12-26 07:15 HK",
-      "vol_oi": 5.22,
-      "volume": 522
+      "updated_at": "2026-12-30 08:01 HK",
+      "vol_oi": 8.18,
+      "volume": 1431
     }
   },
-  "updated_at": "2026-12-26 07:15 HK"
+  "updated_at": "2026-12-30 08:01 HK"
 }
