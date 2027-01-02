@@ -9,24 +9,24 @@
       "expiry": "2027-01-08",
       "first_seen_at": "2027-01-01 07:57 HK",
       "first_seen_date": "2027-01-01",
-      "iv": 54.3,
+      "iv": 61.6,
       "last": 6.85,
       "last_trade_time": "2027-01-01 04:59 HK",
       "mid": 6.8,
       "openInterest": 307,
       "pct_otm": 2.0,
       "premium": 1362720.0,
-      "score": 92,
-      "seen_date": "2027-01-01",
+      "score": 97,
+      "seen_date": "2027-01-02",
       "strike": 275.0,
       "symbol": "CRWD",
-      "tags": "CALL, 8-14DTE, near/OTM, Vol/OI>=5, Prem>$1M, Above MA",
+      "tags": "CALL, 0-7DTE, near/OTM, Vol/OI>=5, Prem>$1M, Above MA",
       "ticker": "NASDAQ:CRWD",
       "type": "CALL",
-      "updated_at": "2027-01-01 07:57 HK",
+      "updated_at": "2027-01-02 08:24 HK",
       "vol_oi": 6.53,
       "volume": 2004
     }
   },
-  "updated_at": "2027-01-01 07:57 HK"
+  "updated_at": "2027-01-02 08:24 HK"
 }
